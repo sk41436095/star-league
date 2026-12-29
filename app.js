@@ -958,7 +958,7 @@ function renderLeagueStandings() {
         <span class="lg-team">${escapeHtml(r.name)}</span>
         <span class="lg-num w">${r.w}</span>
         <span class="lg-num l">${r.l}</span>
-        <span class="lg-num sets">${r.gw}-${r.gl}<small class="${dCls}">${diffText}</small></span>
+        <span class="lg-num sets">${r.gw}-${r.gl}<small class="${dCls}">(${diffText})</small></span>
         <span class="lg-num played">${r.played}</span>
       </div>`;
     })
