@@ -210,6 +210,35 @@ check('합계 검산 287/148/435 ✓', res['check287'] and res['check148'] and r
 check('실시간 연결 표시', res['conn'].endswith('live') and res['connText'] == '실시간 연결', (res['conn'], res['connText']))
 check('빈 최근 경기 안내', res['emptyRecent'])
 
+print('1-2) 1·2·3위 포디움 + ⚡ 빠른 경기 기록 버튼')
+res = ev('''(() => {
+  const html = _view();
+  const i2 = html.indexOf('podium-card second');
+  const i1 = html.indexOf('podium-card first');
+  const i3 = html.indexOf('podium-card third');
+  const listStart = html.indexOf('<ul class="rank-list">');
+  const listHtml = html.slice(listStart);
+  return {
+    podium: html.includes('class="podium'),
+    order: i2 > -1 && i1 > i2 && i3 > i1,
+    medals: html.includes('podium-medal" aria-hidden="true">🥈') && html.includes('podium-medal" aria-hidden="true">👑') && html.includes('podium-medal" aria-hidden="true">🥉'),
+    topNames: html.includes('podium-name">원상돈') && html.includes('podium-name">김성남') && html.includes('podium-name">임정현'),
+    topRates: html.includes('podium-rate">62.2%') && html.includes('podium-rate">57.1%') && html.includes('podium-rate">53.8%'),
+    wl: html.includes('podium-wl">28승 17패') && html.includes('podium-wl">48승 36패'),
+    listCount: (listHtml.match(/rank-item/g) || []).length,
+    startsAt4: listHtml.includes('rank-badge">4<'),
+    quickBtn: html.includes('class="quick-record-btn" data-action="tab" data-tab="record"') && html.includes('⚡ 빠른 경기 기록'),
+    podiumTap: html.includes('data-action="toggle-player" data-id="b_wsd"'),
+  };
+})()''')
+check('포디움 3단 카드 렌더', res['podium'] and res['topNames'], res)
+check('배치 순서: 2위(왼) → 1위(가운데) → 3위(오른)', res['order'], res)
+check('메달 🥈·👑·🥉', res['medals'], res)
+check('필터 기준 상위 3명 승률/전적', res['topRates'] and res['wl'], res)
+check('4위부터 리스트 이어짐 (9명, 4위부터)', res['listCount'] == 9 and res['startsAt4'], res)
+check('⚡ 빠른 경기 기록 버튼 → 경기 기록 탭 연결', res['quickBtn'], res)
+check('포디움 카드도 선수 상세 토글 연결', res['podiumTap'], res)
+
 print('2) 순위표 필터 / 선수 상세 펼치기')
 ctx.eval("_click('filter', { filter: 'hunter' });")
 res = ev("(() => ({ h: _view().includes('헌터 순위'), r: _view().includes('66.7%') }))()")
@@ -221,6 +250,12 @@ ctx.eval("_click('filter', { filter: 'all' }); _click('toggle-player', { id: 'b_
 res = ev("(() => ({ d: _view().includes('rank-detail'), t: _view().includes('26승 32패') && _view().includes('12승 12패') }))()")
 check('선수 탭 → 상세 성적 펼침', res['d'] and res['t'], res)
 ctx.eval("_click('toggle-player', { id: 'b_kdw' });")
+ctx.eval("_click('toggle-player', { id: 'b_wsd' });")
+res = ev("(() => ({ d: _view().includes('podium-detail'), t: _view().includes('상세 성적') && _view().includes('28승 17패') && _view().includes('18승 9패') }))()")
+check('포디움 카드 탭 → 1위 상세(종합/헌터/무한) 열림', res['d'] and res['t'], res)
+ctx.eval("_click('toggle-player', { id: 'b_wsd' });")
+res = ev("(() => ({ closed: !_view().includes('podium-detail') }))()")
+check('포디움 카드 다시 탭 → 상세 닫힘', res['closed'], res)
 
 print('3) 경기 기록 탭: 저장')
 ctx.eval("_click('tab', { tab: 'record' });")
@@ -258,6 +293,66 @@ check('경기 반영 후 헌터 합계 288/288', res['total'], res)
 check('최근 경기 목록 표시', res['recent'])
 check('수동 경기 삭제 버튼 표시', res['del'])
 
+print('3-2) 리매치·승패 뒤집기·메모 칩')
+ctx.eval("_click('tab', { tab: 'record' });")
+res = ev('''(() => {
+  const html = _view();
+  return {
+    badge: html.includes('class="open-badge"') && html.includes('누구나'),
+    summaryEmpty: html.includes('pick-summary') && html.includes('선택 없음'),
+    lastLoad: !html.includes('data-action="rematch-load" disabled') && html.includes('↩ 방금 멤버 그대로'),
+    lastLine: html.includes('헌터 · 🏆 강동원 vs 💀 최진호'),
+    swapEnabled: !html.includes('data-action="rematch-swap" disabled'),
+    bigCount: html.includes('count big-count">0명'),
+    chips: (html.match(/data-action="memo-chip"/g) || []).length,
+    chipNames: ['점심내기', '커피내기', '복수전', '역전승', '명승부', '연습전'].every((c) => html.includes('data-chip="' + c + '"')),
+  };
+})()''')
+check('경기 기록 상단 누구나 배지', res['badge'], res)
+check('상단 선택 요약 줄 + 큰 인원 카운트', res['summaryEmpty'] and res['bigCount'], res)
+check('↩ 방금 멤버 그대로 활성 + 최근 경기 요약', res['lastLoad'] and res['lastLine'], res)
+check('⇄ 승·패 뒤집기 활성', res['swapEnabled'], res)
+check('메모 원탭 칩 6종', res['chips'] == 6 and res['chipNames'], res)
+ctx.eval("_click('rematch-load');")
+res = ev('''(() => {
+  const h = _view();
+  return {
+    win: /data-team="winners" data-id="b_kdw" aria-pressed="true"/.test(h),
+    lose: /data-team="losers" data-id="b_cjh" aria-pressed="true"/.test(h),
+    count: h.includes('ps-count">1<small>명'),
+    names: h.includes('ps-names">강동원') && h.includes('ps-names">최진호'),
+    toast: _toast(),
+  };
+})()''')
+check('↩ 방금 멤버 그대로 → 맵·승/패 팀 복원', res['win'] and res['lose'] and res['count'] and res['names'], res)
+ctx.eval("_click('rematch-swap');")
+res = ev('''(() => ({
+  win: /data-team="winners" data-id="b_cjh" aria-pressed="true"/.test(_view()),
+  lose: /data-team="losers" data-id="b_kdw" aria-pressed="true"/.test(_view()),
+}))()''')
+check('⇄ 승·패 뒤집기 → 승리팀↔패배팀 스왑', res['win'] and res['lose'], res)
+ctx.eval("_click('toggle-record-pick', { team: 'winners', id: 'b_cjh' }); _click('toggle-record-pick', { team: 'losers', id: 'b_kdw' });")
+res = ev("(() => ({ empty: _view().includes('선택 없음') }))()")
+check('선택 비움', res['empty'], res)
+ctx.eval("_click('rematch-swap');")
+res = ev('''(() => ({
+  win: /data-team="winners" data-id="b_cjh" aria-pressed="true"/.test(_view()),
+  lose: /data-team="losers" data-id="b_kdw" aria-pressed="true"/.test(_view()),
+}))()''')
+check('빈 상태에서 ⇄ → 방금 경기를 뒤집어 불러오기', res['win'] and res['lose'], res)
+ctx.eval("_click('toggle-record-pick', { team: 'winners', id: 'b_cjh' }); _click('toggle-record-pick', { team: 'losers', id: 'b_kdw' });")
+ctx.eval("_click('memo-chip', { chip: '점심내기' });")
+res = ev('''(() => { const h = _view(); return { v: h.includes('value="점심내기"'), on: /class="memo-chip on"[^>]*data-chip="점심내기"/.test(h) }; })()''')
+check('메모 칩 탭 → 메모 입력란 채움 + 칩 활성', res['v'] and res['on'], res)
+ctx.eval("_click('memo-chip', { chip: '점심내기' });")
+res = ev('''(() => { const h = _view(); return { v: h.includes('value=""'), on: !/class="memo-chip on"/.test(h) }; })()''')
+check('같은 칩 다시 탭 → 메모 비움 (토글)', res['v'] and res['on'], res)
+ctx.eval("_click('memo-chip', { chip: '점심내기' }); _click('memo-chip', { chip: '복수전' });")
+res = ev("(() => ({ v: _view().includes('value=\"복수전\"') }))()")
+check('다른 칩 탭 → 메모 교체', res['v'], res)
+ctx.eval("_click('memo-chip', { chip: '복수전' });")
+ctx.eval("_click('tab', { tab: 'rank' });")
+
 print('4) 경기 삭제 2회 탭 확인')
 ctx.eval("_click('delete-match', { id: 'm1' });")
 res = ev("(() => ({ armed: _view().includes('한 번 더 탭!'), notDeletedYet: !_fx.writes.some(w => w.kind === 'deleteDoc') }))()")
@@ -271,8 +366,9 @@ flush()
 
 print('5) 승부의 신: 예측 등록 + 배당 자동 계산')
 ctx.eval("_click('tab', { tab: 'oracle' });")
-res = ev("(() => ({ hero: _view().includes('승부의 신'), form: _view().includes('새 예측 매치'), formOpen: _view().includes('예측 매치 등록 닫기') }))()")
+res = ev("(() => ({ hero: _view().includes('승부의 신'), form: _view().includes('새 예측 매치'), formOpen: _view().includes('예측 매치 등록 닫기'), badge: _view().includes('open-badge oracle') && _view().includes('누구나') }))()")
 check('승부의 신 탭: 예측 없을 때 등록 폼 자동 열림', res['hero'] and res['form'] and res['formOpen'], res)
+check('승부의 신 상단 누구나 배지', res['badge'], res)
 ctx.eval("_click('set-pred-map', { map: 'inf' }); _click('toggle-pred-pick', { team: 'teamA', id: 'b_kdw' }); _click('toggle-pred-pick', { team: 'teamB', id: 'b_wsd' }); _input('predMemo', '점심내기 1:1');")
 res = ev('''(() => {
   const html = _view();

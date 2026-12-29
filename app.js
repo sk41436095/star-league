@@ -37,6 +37,10 @@ const {
   genId,
   sortPlayers,
   safeMapKey,
+  MEMO_CHIPS,
+  applyMemoChip,
+  latestMatch,
+  rematchFrom,
 } = L;
 
 /* ------------------------------------------------------------------ */
@@ -168,6 +172,7 @@ const state = {
   expanded: new Set(),
   myId: readStored(LS_MY),
   record: { map: 'hunter', winners: [], losers: [], memo: '' },
+  lastRecord: null,
   pred: { map: 'hunter', teamA: [], teamB: [], memo: '', open: null },
   playerNewName: '',
   pendingDelete: null,
@@ -384,6 +389,33 @@ function segHtml(items, activeKey, action) {
     .join('');
 }
 
+function detailGridHtml(st) {
+  const s = st || {};
+  const all = s.all || { w: 0, l: 0, games: 0, rate: 0 };
+  const hunter = s.hunter || { w: 0, l: 0, games: 0, rate: 0 };
+  const inf = s.inf || { w: 0, l: 0, games: 0, rate: 0 };
+  return `<div class="detail-grid">
+    <div class="detail-cell"><span class="k">종합</span><strong>${rateText(all)}</strong><span class="wl">${all.w}승 ${all.l}패</span></div>
+    <div class="detail-cell hunter"><span class="k">헌터</span><strong>${rateText(hunter)}</strong><span class="wl">${hunter.w}승 ${hunter.l}패</span></div>
+    <div class="detail-cell inf"><span class="k">무한</span><strong>${rateText(inf)}</strong><span class="wl">${inf.w}승 ${inf.l}패</span></div>
+  </div>`;
+}
+
+function podiumCardHtml(r, me) {
+  const expanded = state.expanded.has(r.id);
+  const place = r.rank === 1 ? 'first' : r.rank === 2 ? 'second' : 'third';
+  const medal = r.rank === 1 ? '👑' : r.rank === 2 ? '🥈' : '🥉';
+  const label = `${r.rank}위`;
+  const meTag = r.id === me ? '<span class="me-tag">나</span>' : '';
+  return `<button type="button" class="podium-card ${place}${expanded ? ' open' : ''}" data-action="toggle-player" data-id="${escapeHtml(r.id)}" aria-expanded="${expanded}" aria-label="${label} ${escapeHtml(r.name)} 승률 ${escapeHtml(rateText(r.stat))}">
+    <span class="podium-medal" aria-hidden="true">${medal}</span>
+    <span class="podium-name">${escapeHtml(r.name)}${meTag}</span>
+    <span class="podium-rate">${rateText(r.stat)}</span>
+    <span class="podium-wl">${r.w}승 ${r.l}패</span>
+    <span class="podium-base" aria-hidden="true">${label}</span>
+  </button>`;
+}
+
 function renderRank() {
   if (!state.players.length) return renderEmptyPlayers();
 
@@ -393,28 +425,34 @@ function renderRank() {
   const me = state.myId;
   const filterTitle = filter === 'all' ? '종합 순위 (무한 + 헌터)' : `${FILTER_LABEL[filter]} 순위`;
 
-  const items = rows
+  const top3 = rows.slice(0, 3);
+  const rest = rows.slice(3);
+  // 시상대 배치: 왼쪽 2위 → 가운데 1위 → 오른쪽 3위
+  const podiumOrder = [top3[1], top3[0], top3[2]].filter(Boolean);
+  const podiumHtml = `<div class="podium${top3.length < 3 ? ' few' : ''}" aria-label="${escapeHtml(filterTitle)} TOP 3 시상대">
+    ${podiumOrder.map((r) => podiumCardHtml(r, me)).join('')}
+  </div>`;
+  const podiumDetailHtml = top3
+    .filter((r) => state.expanded.has(r.id))
+    .map((r) => {
+      const medal = r.rank === 1 ? '👑' : r.rank === 2 ? '🥈' : '🥉';
+      return `<div class="podium-detail">
+        <div class="podium-detail-head">${medal} ${escapeHtml(r.name)} 상세 성적</div>
+        ${detailGridHtml(S.byId[r.id])}
+      </div>`;
+    })
+    .join('');
+
+  const items = rest
     .map((r) => {
       const expanded = state.expanded.has(r.id);
       const st = S.byId[r.id] || {};
-      const all = st.all || { w: 0, l: 0, games: 0, rate: 0 };
-      const hunter = st.hunter || { w: 0, l: 0, games: 0, rate: 0 };
-      const inf = st.inf || { w: 0, l: 0, games: 0, rate: 0 };
-      const crown = r.rank === 1 && r.games > 0;
       const barW = Math.max(0, Math.min(100, r.rate * 100)).toFixed(1);
       const meTag = r.id === me ? '<span class="me-tag">나</span>' : '';
-      const detail = expanded
-        ? `<div class="rank-detail">
-            <div class="detail-grid">
-              <div class="detail-cell"><span class="k">종합</span><strong>${rateText(all)}</strong><span class="wl">${all.w}승 ${all.l}패</span></div>
-              <div class="detail-cell hunter"><span class="k">헌터</span><strong>${rateText(hunter)}</strong><span class="wl">${hunter.w}승 ${hunter.l}패</span></div>
-              <div class="detail-cell inf"><span class="k">무한</span><strong>${rateText(inf)}</strong><span class="wl">${inf.w}승 ${inf.l}패</span></div>
-            </div>
-          </div>`
-        : '';
+      const detail = expanded ? `<div class="rank-detail">${detailGridHtml(st)}</div>` : '';
       return `<li class="rank-item${expanded ? ' open' : ''}">
         <button type="button" class="rank-row" data-action="toggle-player" data-id="${escapeHtml(r.id)}" aria-expanded="${expanded}">
-          <span class="rank-badge${r.rank <= 3 ? ' top' + r.rank : ''}${crown ? ' crown' : ''}">${crown ? '👑' : r.rank}</span>
+          <span class="rank-badge">${r.rank}</span>
           <span class="rank-main">
             <span class="rank-name">${escapeHtml(r.name)}${meTag}</span>
             <span class="rank-sub">${r.w}승 ${r.l}패 · ${r.games}전</span>
@@ -454,11 +492,22 @@ function renderRank() {
         .join('')}
     </div>
 
+    <button type="button" class="quick-record-btn" data-action="tab" data-tab="record">
+      <span class="qr-text">
+        <span class="qr-main">⚡ 빠른 경기 기록</span>
+        <span class="qr-sub">로그인 없이 누구나 · 3초 컷 입력</span>
+      </span>
+      <span class="qr-go" aria-hidden="true">→</span>
+    </button>
+
     <div class="card leaderboard">
       <div class="card-head">
         <h2>${filterTitle}</h2>
         <span class="sub">${rows.length}명 · 승률순</span>
       </div>
+      ${podiumHtml}
+      ${podiumDetailHtml}
+      ${podiumDetailHtml ? '' : '<p class="tiny podium-hint">포디움 카드를 탭하면 종합·헌터·무한 상세 성적이 열려요.</p>'}
       <ul class="rank-list">${items}</ul>
     </div>
 
@@ -542,6 +591,23 @@ function renderFatal() {
 /* Render — record tab                                                 */
 /* ------------------------------------------------------------------ */
 
+function latestKnownMatch() {
+  const fromDb = latestMatch(state.matches);
+  const local = state.lastRecord;
+  const dbMs = fromDb ? matchMs(fromDb) : 0;
+  if (local && local.at >= dbMs) {
+    return { map: local.map, winners: local.winners.slice(), losers: local.losers.slice() };
+  }
+  if (fromDb) {
+    return {
+      map: fromDb.map,
+      winners: Array.isArray(fromDb.winners) ? fromDb.winners.slice() : [],
+      losers: Array.isArray(fromDb.losers) ? fromDb.losers.slice() : [],
+    };
+  }
+  return null;
+}
+
 function renderRecord() {
   if (!state.players.length) return renderEmptyPlayers();
   const S = computeStats(state.players, state.matches);
@@ -575,23 +641,67 @@ function renderRecord() {
       <div class="pv-side"><span class="pv-label lose">💀 패배 ${r.losers.length}명</span><span class="pv-names">${escapeHtml(lNames)}</span></div>`;
   }
 
+  const last = latestKnownMatch();
+  const lastMap = last ? safeMapKey(last.map) : null;
+  const lastW = last ? namesOf(last.winners) : [];
+  const lastL = last ? namesOf(last.losers) : [];
+  const lastLine =
+    last && lastMap
+      ? `${MAP_LABEL[lastMap]} · 🏆 ${escapeHtml(lastW.join(', ') || '—')} vs 💀 ${escapeHtml(lastL.join(', ') || '—')}`
+      : '아직 기록된 경기가 없어요';
+  const canSwap = r.winners.length > 0 || r.losers.length > 0 || !!last;
+  const wSummary = r.winners.length ? namesOf(r.winners).join(', ') : '선택 없음';
+  const lSummary = r.losers.length ? namesOf(r.losers).join(', ') : '선택 없음';
+
+  const memoChipHtml = MEMO_CHIPS.map((chip) => {
+    const on = String(r.memo || '').trim() === chip;
+    return `<button type="button" class="memo-chip${on ? ' on' : ''}" data-action="memo-chip" data-chip="${escapeHtml(chip)}" aria-pressed="${on}">${escapeHtml(chip)}</button>`;
+  }).join('');
+
   return `<section class="tab-page" aria-label="경기 기록">
+    <div class="open-badge" role="note">🔓 로그인·권한 제한 없이 팀원 누구나 바로 기록·수정·삭제할 수 있어요</div>
+
     <div class="card record-card">
       <div class="card-head">
         <h2>⚔️ 새 경기 기록</h2>
         <span class="sub">저장하면 12명 화면에 즉시 반영!</span>
       </div>
 
+      <div class="pick-summary" aria-live="polite">
+        <div class="ps-side win">
+          <span class="ps-label">🏆 승리팀</span>
+          <span class="ps-count">${r.winners.length}<small>명</small></span>
+          <span class="ps-names${r.winners.length ? '' : ' empty'}">${escapeHtml(wSummary)}</span>
+        </div>
+        <div class="ps-side lose">
+          <span class="ps-label">💀 패배팀</span>
+          <span class="ps-count">${r.losers.length}<small>명</small></span>
+          <span class="ps-names${r.losers.length ? '' : ' empty'}">${escapeHtml(lSummary)}</span>
+        </div>
+      </div>
+
+      <div class="rematch-box${last ? '' : ' empty'}">
+        <div class="rematch-head">
+          <span class="rematch-title">🔁 리매치 빠른 채우기</span>
+          <span class="rematch-last">${lastLine}</span>
+        </div>
+        <div class="rematch-btns">
+          <button type="button" class="btn rematch-btn" data-action="rematch-load"${last ? '' : ' disabled'}>↩ 방금 멤버 그대로</button>
+          <button type="button" class="btn rematch-btn" data-action="rematch-swap"${canSwap ? '' : ' disabled'}>⇄ 승·패 뒤집기</button>
+        </div>
+      </div>
+
       <div class="field-label">맵 선택</div>
       <div class="seg" role="group" aria-label="맵 선택">${segHtml([['hunter', '헌터'], ['inf', '무한']], mapKey, 'set-record-map')}</div>
 
-      <div class="field-label win">🏆 승리팀 선수 <span class="count">${r.winners.length}명</span></div>
+      <div class="field-label win">🏆 승리팀 선수 <span class="count big-count">${r.winners.length}명</span></div>
       <div class="chips">${chips('winners')}</div>
 
-      <div class="field-label lose">💀 패배팀 선수 <span class="count">${r.losers.length}명</span></div>
+      <div class="field-label lose">💀 패배팀 선수 <span class="count big-count">${r.losers.length}명</span></div>
       <div class="chips">${chips('losers')}</div>
 
-      <label class="field-label" for="recordMemo">한줄 메모 (선택)</label>
+      <label class="field-label" for="recordMemo">한줄 메모 (선택) <span class="memo-quick-hint">원탭 칩</span></label>
+      <div class="memo-chips" role="group" aria-label="메모 원탭 칩">${memoChipHtml}</div>
       <input id="recordMemo" class="input" type="text" maxlength="80" autocomplete="off" placeholder="예: 점심내기 3:3 · 박 터뜨리기" value="${escapeHtml(r.memo)}">
 
       <div class="save-preview${valid ? ' ready' : ''}">${preview}</div>
@@ -599,6 +709,7 @@ function renderRecord() {
     </div>
 
     <div class="card tip-card">
+      <p class="tiny">💡 <b>리매치 3초 컷!</b> 방금 끝난 판과 멤버가 같으면 <b>↩ 방금 멤버 그대로</b>, 승패가 뒤바뀌면 <b>⇄ 승·패 뒤집기</b> 한 번이면 끝나요.</p>
       <p class="tiny">💡 <b>팀전도 한 번에!</b> 3:3 팀전이면 승리팀 3명, 패배팀 3명을 각각 탭해 한 경기로 저장하세요.</p>
       <p class="tiny">💡 다른 팀에 이미 고른 선수를 탭하면 그 팀으로 <b>자동 이동</b>합니다.</p>
       <p class="tiny">💡 잘못 기록한 경기는 <b>순위표 탭 → 최근 경기</b>에서 두 번 탭해서 삭제할 수 있어요. (승부의 신으로 마감된 경기는 승부의 신 탭에서 '마감 취소')</p>
@@ -897,6 +1008,8 @@ function renderOracle() {
       </div>
     </div>
 
+    <div class="open-badge oracle" role="note">🔓 로그인 없이 팀원 누구나 — 예측 등록·투표·마감 바로 가능!</div>
+
     <button type="button" class="btn ghost full toggle-form-btn" data-action="toggle-pred-form" aria-expanded="${formOpen}">${formOpen ? '▲ 새 예측 매치 등록 닫기' : '＋ 새 예측 매치 등록'}</button>
     ${formOpen ? renderOracleForm(S) : ''}
 
@@ -1122,13 +1235,21 @@ function saveRecord() {
     createdAt: serverTimestamp(),
     createdAtMs: Date.now(),
   };
+  const localRec = { map: mapKey, winners: winners.slice(), losers: losers.slice(), at: Date.now() };
+  state.lastRecord = localRec;
   state.record.winners = [];
   state.record.losers = [];
   state.record.memo = '';
   render();
   addDoc(collection(db, 'matches'), payload)
-    .then(() => showToast(`✅ ${MAP_LABEL[mapKey]} 경기 저장 완료! 전원 화면에 반영됩니다`))
-    .catch((e) => showToast('❌ 저장 실패: ' + friendlyError(e)));
+    .then(() => showToast(`✅ ${MAP_LABEL[mapKey]} 경기 저장 완료! ↩ 방금 멤버 그대로 1탭으로 바로 다음 판`))
+    .catch((e) => {
+      if (state.lastRecord === localRec) {
+        state.lastRecord = null;
+        render();
+      }
+      showToast('❌ 저장 실패: ' + friendlyError(e));
+    });
 }
 
 function savePrediction() {
@@ -1432,6 +1553,58 @@ async function handleClick(e) {
         state.record.map = m;
         render();
       }
+      break;
+    }
+    case 'rematch-load': {
+      const last = latestKnownMatch();
+      if (!last) {
+        showToast('불러올 최근 경기가 없어요');
+        break;
+      }
+      const validIds = new Set(state.players.map((p) => p.id));
+      const plan = rematchFrom(last, validIds, false);
+      if (!plan) {
+        showToast('최근 경기를 불러올 수 없어요');
+        break;
+      }
+      state.record.map = plan.map;
+      state.record.winners = plan.winners;
+      state.record.losers = plan.losers;
+      render();
+      showToast('↩ 방금 멤버 그대로 불러왔어요!');
+      break;
+    }
+    case 'rematch-swap': {
+      if (state.record.winners.length > 0 || state.record.losers.length > 0) {
+        const w = state.record.winners;
+        state.record.winners = state.record.losers;
+        state.record.losers = w;
+        render();
+        showToast('⇄ 승리팀 ↔ 패배팀을 뒤집었어요!');
+        break;
+      }
+      const last = latestKnownMatch();
+      if (!last) {
+        showToast('뒤집을 선택이나 최근 경기가 없어요');
+        break;
+      }
+      const validIds = new Set(state.players.map((p) => p.id));
+      const plan = rematchFrom(last, validIds, true);
+      if (!plan) {
+        showToast('최근 경기를 불러올 수 없어요');
+        break;
+      }
+      state.record.map = plan.map;
+      state.record.winners = plan.winners;
+      state.record.losers = plan.losers;
+      render();
+      showToast('⇄ 방금 경기를 승·패 뒤집어 불러왔어요!');
+      break;
+    }
+    case 'memo-chip': {
+      const chip = el.dataset.chip || '';
+      state.record.memo = applyMemoChip(state.record.memo, chip);
+      render();
       break;
     }
     case 'toggle-record-pick': {

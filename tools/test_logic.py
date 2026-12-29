@@ -219,6 +219,52 @@ check('정렬 order 없음은 뒤로', res['sort'] == ['a', 'b', 'c'], res['sort
 check('safeMapKey unknown → null', res['unk'] is None)
 check('SEED 불변', res['seedCopy']['w'] == 435 and res['seedCopy']['l'] == 435)
 
+print('6) v2 빠른 기록 도우미 (메모 칩 / 리매치 / 최신 경기)')
+res = json.loads(ev(r'''
+(() => {
+  const L = globalThis.SCLogic;
+  const matches = [
+    { id: 'old', map: 'hunter', winners: ['b_kdw'], losers: ['b_cjh'], createdAtMs: 1000 },
+    { id: 'new', map: 'inf', winners: ['b_ksn', 'b_dead'], losers: ['b_kdg'], createdAt: { seconds: 2 } },
+    { id: 'bad', map: 'weird', winners: ['b_kdw'], losers: ['b_cjh'], createdAtMs: 99999 },
+  ];
+  const latest = L.latestMatch(matches);
+  const valid = new Set(['b_kdw', 'b_cjh', 'b_ksn', 'b_kdg']);
+  const same = L.rematchFrom(latest, valid, false);
+  const swapped = L.rematchFrom(latest, valid, true);
+  return {
+    chips: L.MEMO_CHIPS,
+    c1: L.applyMemoChip('', '점심내기'),
+    c2: L.applyMemoChip('점심내기', '점심내기'),
+    c3: L.applyMemoChip('점심내기 1:1', '커피내기'),
+    c4: L.applyMemoChip('  복수전  ', '복수전'),
+    c5: L.applyMemoChip('역전승', ''),
+    latestId: latest ? latest.id : null,
+    same: same,
+    swapped: swapped,
+    none: L.rematchFrom(null, valid, false),
+    badMap: L.rematchFrom({ map: 'weird', winners: ['b_kdw'], losers: ['b_cjh'] }, valid, false),
+    noValid: L.rematchFrom(latest, new Set([]), false),
+  };
+})()
+'''))
+check('메모 칩 6종', res['chips'] == ['점심내기', '커피내기', '복수전', '역전승', '명승부', '연습전'], res['chips'])
+check('칩 탭 → 메모 채움', res['c1'] == '점심내기')
+check('같은 칩 다시 탭 → 비움', res['c2'] == '')
+check('다른 글자 있으면 교체', res['c3'] == '커피내기')
+check('앞뒤 공백 같은 칩 → 비움', res['c4'] == '')
+check('빈 칩은 무시', res['c5'] == '역전승')
+check('최신 경기 = createdAt.seconds 포함 new (잘못된 맵 제외)', res['latestId'] == 'new', res['latestId'])
+check('방금 멤버 그대로 (삭제 선수 제외)', res['same'] == {'map': 'inf', 'winners': ['b_ksn'], 'losers': ['b_kdg']}, res['same'])
+check('승·패 뒤집기', res['swapped'] == {'map': 'inf', 'winners': ['b_kdg'], 'losers': ['b_ksn']}, res['swapped'])
+check('경기 없음 → null', res['none'] is None)
+check('잘못된 맵 → null', res['badMap'] is None)
+check('유효 선수 없으면 빈 팀', res['noValid'] == {'map': 'inf', 'winners': [], 'losers': []}, res['noValid'])
+
+print('7) Service Worker 캐시 버전 v2')
+sw_src = open(os.path.join(ROOT, 'sw.js'), encoding='utf-8').read()
+check('CACHE_NAME = star-league-shell-v2', "const CACHE_NAME = 'star-league-shell-v2';" in sw_src)
+
 print()
 if failures:
     print('FAILED:', failures)

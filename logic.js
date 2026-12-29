@@ -8,6 +8,7 @@
   const MAP_KEYS = ['hunter', 'inf'];
   const MAP_LABEL = { hunter: '헌터', inf: '무한' };
   const FILTER_LABEL = { all: '종합', hunter: '헌터', inf: '무한' };
+  const MEMO_CHIPS = ['점심내기', '커피내기', '복수전', '역전승', '명승부', '연습전'];
 
   // 2026-12-29 기준 확정 초기 전적 (무한 148/148, 헌터 287/287, 총 435/435)
   const SEED_PLAYERS = [
@@ -387,10 +388,61 @@
     });
   }
 
+  // 원탭 메모 칩: 지금 메모가 같은 글자면 비우기(토글), 다르면 그 글자로 교체
+  function applyMemoChip(memo, chip) {
+    const cur = String(memo == null ? '' : memo).trim();
+    const next = String(chip == null ? '' : chip).trim();
+    if (!next) return cur;
+    return cur === next ? '' : next;
+  }
+
+  // 경기 기록 시각(ms): createdAtMs 우선, 없으면 createdAt.seconds 사용
+  function matchTimeMs(m) {
+    const t = Number(m && m.createdAtMs);
+    if (Number.isFinite(t) && t > 0) return t;
+    const s = m && m.createdAt && Number(m.createdAt.seconds);
+    return Number.isFinite(s) ? s * 1000 : 0;
+  }
+
+  // 가장 최근에 기록된 경기 1건 (맵이 올바른 경기만)
+  function latestMatch(matches) {
+    let best = null;
+    let bestMs = -1;
+    (matches || []).forEach(function (m) {
+      if (!m || !safeMapKey(m.map)) return;
+      const t = matchTimeMs(m);
+      if (t > bestMs) {
+        bestMs = t;
+        best = m;
+      }
+    });
+    return best;
+  }
+
+  // 최근 경기에서 리매치 폼 초안 만들기 (삭제된 선수 제외, swap=true면 승·패 뒤집기)
+  function rematchFrom(match, validIds, swap) {
+    if (!match) return null;
+    const map = safeMapKey(match.map);
+    if (!map) return null;
+    const keep = function (id) {
+      if (!validIds) return true;
+      return typeof validIds.has === 'function' ? validIds.has(id) : validIds.indexOf(id) !== -1;
+    };
+    let winners = (Array.isArray(match.winners) ? match.winners : []).filter(keep);
+    let losers = (Array.isArray(match.losers) ? match.losers : []).filter(keep);
+    if (swap) {
+      const tmp = winners;
+      winners = losers;
+      losers = tmp;
+    }
+    return { map: map, winners: winners.slice(), losers: losers.slice() };
+  }
+
   root.SCLogic = {
     MAP_KEYS: MAP_KEYS,
     MAP_LABEL: MAP_LABEL,
     FILTER_LABEL: FILTER_LABEL,
+    MEMO_CHIPS: MEMO_CHIPS,
     SEED_PLAYERS: SEED_PLAYERS,
     escapeHtml: escapeHtml,
     safeMapKey: safeMapKey,
@@ -411,5 +463,9 @@
     cleanName: cleanName,
     genId: genId,
     sortPlayers: sortPlayers,
+    applyMemoChip: applyMemoChip,
+    matchTimeMs: matchTimeMs,
+    latestMatch: latestMatch,
+    rematchFrom: rematchFrom,
   };
 })(typeof window !== 'undefined' ? window : globalThis);
