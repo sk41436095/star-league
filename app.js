@@ -1041,7 +1041,7 @@ function renderLeagueNewForm(err) {
     <label class="field-label" for="leagueNewMemo">일시 · 메모 (선택)</label>
     <input id="leagueNewMemo" class="input" type="text" maxlength="80" autocomplete="off" placeholder="예: 오늘 20시 · 1차전" value="${escapeHtml(v.memo)}">
     ${preview}
-    <p class="tiny lnf-hint">${escapeHtml(err || '두 팀을 고르면 매치가 열려요 · 횟수 제한 없이 자유롭게!')}</p>
+    <p class="tiny lnf-hint">${escapeHtml(err || '준비 완료! ⚔️ 매치 등록을 누르면 바로 열려요 · 횟수 제한 없음')}</p>
     <button type="button" class="btn primary big full" data-action="league-create"${err ? ' disabled' : ''}>⚔️ 매치 등록</button>
   </div>`;
 }
