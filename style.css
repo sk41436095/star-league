@@ -2354,7 +2354,23 @@ a {
 
 /* ==========================================================================
    v3 · 승부의 신 5팀 풀리그 (5판 3선승 · 3/1/0점 채점)
+   v4 · 그날그날 자유 매치 등록 + 초깔끔 UI
    ========================================================================== */
+
+.oracle-badges {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-top: 8px;
+}
+.oracle-badges .open-badge,
+.oracle-badges .rule-badge-bar {
+  margin-top: 0;
+  padding: 8px 6px;
+  min-height: 38px;
+  font-size: 11.5px;
+  line-height: 1.3;
+}
 
 .rule-badge-bar {
   display: flex;
@@ -2391,7 +2407,7 @@ a {
 .league-thead,
 .league-trow {
   display: grid;
-  grid-template-columns: 26px minmax(0, 1fr) 26px 26px 44px 40px 32px;
+  grid-template-columns: 24px minmax(0, 1fr) 26px 26px 72px 32px;
   align-items: center;
   gap: 4px;
   font-variant-numeric: tabular-nums;
@@ -2462,6 +2478,21 @@ a {
 .lg-num.sets {
   font-size: 11.5px;
   color: var(--muted);
+  white-space: nowrap;
+}
+.lg-num.sets small {
+  margin-left: 3px;
+  font-size: 10.5px;
+  font-weight: 800;
+}
+.lg-num.sets small.dplus {
+  color: var(--win);
+}
+.lg-num.sets small.dminus {
+  color: #ff9a9a;
+}
+.lg-num.sets small.dzero {
+  color: var(--dim);
 }
 .lg-num.diff {
   font-size: 11.5px;
@@ -2533,6 +2564,17 @@ a {
   align-items: center;
   gap: 6px;
   margin-bottom: 9px;
+}
+.league-card-head .league-state {
+  margin-left: 0;
+}
+.league-when {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--dim);
+}
+.league-card-head .league-del {
+  margin-left: auto;
 }
 .league-no {
   font-size: 12px;
@@ -2807,7 +2849,7 @@ a {
 @media (max-width: 380px) {
   .league-thead,
   .league-trow {
-    grid-template-columns: 22px minmax(0, 1fr) 22px 22px 38px 34px 26px;
+    grid-template-columns: 20px minmax(0, 1fr) 22px 22px 64px 28px;
     gap: 3px;
   }
   .lg-team {
@@ -2815,5 +2857,196 @@ a {
   }
   .lf-score {
     font-size: 22px;
+  }
+}
+
+/* ==========================================================================
+   v4 · 자유 매치 등록 · 초깔끔 UI
+   ========================================================================== */
+
+.league-rank.compact {
+  padding: 12px 14px;
+}
+.league-rank.compact .card-head {
+  margin-bottom: 4px;
+}
+.rank-locked {
+  margin: 2px 0 0;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--muted);
+  text-align: center;
+  line-height: 1.5;
+}
+
+/* ③ + 새 매치 열기 */
+.league-new-wrap {
+  margin: 10px 0 4px;
+}
+.btn.league-new-btn {
+  border-color: rgba(244, 197, 77, 0.55);
+  background: linear-gradient(180deg, rgba(244, 197, 77, 0.22), rgba(244, 197, 77, 0.1));
+  color: #ffe7a8;
+  box-shadow: none;
+}
+.league-new-form {
+  margin-top: 8px;
+  padding: 12px 12px 11px;
+}
+.lnf-row {
+  margin-bottom: 10px;
+}
+.lnf-row .field-label {
+  margin-top: 0;
+}
+.field-label .tiny {
+  margin-left: 4px;
+  font-weight: 600;
+  color: var(--dim);
+}
+.team-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.team-chip {
+  min-height: 38px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line-bright);
+  background: rgba(19, 28, 38, 0.85);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 800;
+  word-break: keep-all;
+  transition: background 0.12s ease, border-color 0.12s ease, transform 0.08s ease;
+}
+.team-chip:active {
+  transform: scale(0.96);
+}
+.team-chip.a {
+  border-color: rgba(84, 170, 255, 0.35);
+}
+.team-chip.b {
+  border-color: rgba(255, 100, 100, 0.35);
+}
+.team-chip.a.on {
+  border-color: var(--inf);
+  background: rgba(84, 170, 255, 0.22);
+  color: #d9ecff;
+  box-shadow: 0 0 0 1px rgba(84, 170, 255, 0.5);
+}
+.team-chip.b.on {
+  border-color: var(--loss);
+  background: rgba(255, 100, 100, 0.22);
+  color: #ffe0e0;
+  box-shadow: 0 0 0 1px rgba(255, 100, 100, 0.5);
+}
+.team-hint {
+  margin: 2px 2px 0;
+}
+.league-new-preview {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin: 9px 0 0;
+  padding: 8px 8px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: rgba(9, 14, 20, 0.55);
+  font-size: 12px;
+  font-weight: 800;
+  text-align: center;
+  word-break: keep-all;
+}
+.league-new-preview .a {
+  color: #8ec5ff;
+}
+.league-new-preview .b {
+  color: #ff9a9a;
+}
+.league-new-preview b {
+  font-size: 11px;
+  color: var(--dim);
+}
+.lnf-hint {
+  margin: 8px 2px 10px;
+  text-align: center;
+}
+.league-empty {
+  margin-bottom: 10px;
+}
+.league-empty .empty-ico {
+  font-size: 28px;
+}
+.league-empty .tiny {
+  margin: 0;
+  line-height: 1.55;
+}
+
+/* ⑤ 완료된 매치 아코디언 (기본 접힘) */
+.league-closed {
+  margin: 12px 0 4px;
+}
+.closed-acc-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--line-bright);
+  background: rgba(19, 28, 38, 0.85);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 900;
+  text-align: left;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+.closed-acc-btn:active {
+  transform: scale(0.99);
+}
+.closed-acc-btn[aria-expanded='true'] {
+  border-color: rgba(180, 140, 255, 0.5);
+  background: rgba(180, 140, 255, 0.1);
+}
+.closed-acc-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.closed-acc-title .pill,
+.league-closed .pill {
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: rgba(11, 17, 24, 0.5);
+  font-size: 11px;
+  font-weight: 800;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.closed-acc-caret {
+  font-size: 11px;
+  color: var(--muted);
+}
+.closed-acc-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+.closed-acc-body .league-card {
+  margin-bottom: 0;
+}
+.closed-acc-body .empty-card {
+  margin: 0;
+}
+
+@media (max-width: 360px) {
+  .oracle-badges {
+    grid-template-columns: 1fr;
   }
 }

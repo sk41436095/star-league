@@ -10,8 +10,8 @@
   const FILTER_LABEL = { all: '종합', hunter: '헌터', inf: '무한' };
   const MEMO_CHIPS = ['점심내기', '커피내기', '복수전', '역전승', '명승부', '연습전'];
 
-  // ── v3 승부의 신 · 5팀 풀리그 (5판 3선승) ──────────────────────────────
-  // 사용자 확정 5팀 (2026-12-29)
+  // ── v4 승부의 신 · 5팀 자유 매치 리그 (5판 3선승) ───────────────────────
+  // 사용자 확정 5팀 (2026-12-29) · 매치가 잡힐 때마다 그날그날 자유 등록 (횟수 제한 없음)
   const LEAGUE_TEAMS = [
     { id: 't1', name: '김성남 / 진성범', playerIds: ['b_ksn', 'b_jsb'] },
     { id: 't2', name: '정승용 / 임정현', playerIds: ['b_jsy', 'b_ijh'] },
@@ -20,18 +20,8 @@
     { id: 't5', name: '장지훈 / 원상돈', playerIds: ['b_jjh', 'b_wsd'] },
   ];
 
-  // 풀리그 5라운드 대진 (5팀 5C2 = 10경기 · 라운드마다 2경기 + 1팀 휴식, 모든 팀이 라운드당 한 번씩 쉼)
-  const LEAGUE_ROUNDS = [
-    [['t2', 't5'], ['t3', 't4']],
-    [['t1', 't5'], ['t2', 't3']],
-    [['t1', 't4'], ['t3', 't5']],
-    [['t1', 't3'], ['t2', 't4']],
-    [['t1', 't2'], ['t4', 't5']],
-  ];
-
   // 투표 선택지 6개: 'a:3:0' = A팀이 3:0 승리
   const LEAGUE_SCORE_OPTIONS = ['a:3:0', 'a:3:1', 'a:3:2', 'b:3:0', 'b:3:1', 'b:3:2'];
-  const LEAGUE_FILTER_LABEL = { all: '전체', open: '진행중', closed: '완료' };
   const LEAGUE_POINTS = { exact: 3, side: 1, miss: 0 };
 
   // 2026-12-29 기준 확정 초기 전적 (무한 148/148, 헌터 287/287, 총 435/435)
@@ -466,28 +456,17 @@
   /* v3 승부의 신 — 5팀 풀리그 (5판 3선승 · 승리만 +1 / 스코어까지 +3 / 오답 0) */
   /* ------------------------------------------------------------------ */
 
-  // 5팀 풀리그 기본 대진 10경기 (l1~l10) — Firestore 에 없을 때 자동 시드
-  function buildLeagueSchedule() {
-    const out = [];
-    let n = 0;
-    LEAGUE_ROUNDS.forEach(function (pairs, ri) {
-      pairs.forEach(function (pair) {
-        n += 1;
-        out.push({
-          id: 'l' + n,
-          order: n,
-          round: ri + 1,
-          teamA: pair[0],
-          teamB: pair[1],
-          status: 'open',
-          winner: '',
-          score: '',
-          memo: '',
-          votes: {},
-        });
-      });
-    });
-    return out;
+  // 자유 매치 등록 검증: 팀A·팀B 모두 확정 5팀 중 하나이고 서로 달라야 함
+  function validateNewLeagueMatch(teamA, teamB) {
+    if (!leagueTeam(teamA)) return '팀A를 선택해 주세요.';
+    if (!leagueTeam(teamB)) return '팀B를 선택해 주세요.';
+    if (teamA === teamB) return '같은 팀은 맞붙을 수 없어요. 다른 팀을 골라 주세요.';
+    return '';
+  }
+
+  // 매치 메모(일시·메모) 정리: 공백 정리 + 앞뒤 제거 + 최대 80자
+  function cleanLeagueMemo(raw) {
+    return String(raw == null ? '' : raw).replace(/\s+/g, ' ').trim().slice(0, 80);
   }
 
   function leagueTeam(id) {
@@ -692,14 +671,21 @@
     return board;
   }
 
-  // 리그 경기 정렬: order(1~10) → id
+  // 리그 매치 등록 시각(ms): createdAtMs 우선, 없으면 createdAt.seconds 사용
+  function leagueCreatedMs(m) {
+    const t = Number(m && m.createdAtMs);
+    if (Number.isFinite(t) && t > 0) return t;
+    const s = m && m.createdAt && Number(m.createdAt.seconds);
+    return Number.isFinite(s) && s > 0 ? s * 1000 : 0;
+  }
+
+  // 리그 경기 정렬: 최신 등록순(내림차순) → id (v4 자유 매치 · order 없음)
   function sortLeagueMatches(matches) {
     return (matches || []).slice().sort(function (a, b) {
-      const ao = Number(a && a.order);
-      const bo = Number(b && b.order);
-      const an = Number.isFinite(ao) && ao > 0 ? ao : 999;
-      const bn = Number.isFinite(bo) && bo > 0 ? bo : 999;
-      return an - bn || String((a && a.id) || '').localeCompare(String((b && b.id) || ''));
+      return (
+        leagueCreatedMs(b) - leagueCreatedMs(a) ||
+        String((b && b.id) || '').localeCompare(String((a && a.id) || ''))
+      );
     });
   }
 
@@ -713,11 +699,11 @@
 
   root.SCLogic = {
     LEAGUE_TEAMS: LEAGUE_TEAMS,
-    LEAGUE_ROUNDS: LEAGUE_ROUNDS,
     LEAGUE_SCORE_OPTIONS: LEAGUE_SCORE_OPTIONS,
-    LEAGUE_FILTER_LABEL: LEAGUE_FILTER_LABEL,
     LEAGUE_POINTS: LEAGUE_POINTS,
-    buildLeagueSchedule: buildLeagueSchedule,
+    validateNewLeagueMatch: validateNewLeagueMatch,
+    cleanLeagueMemo: cleanLeagueMemo,
+    leagueCreatedMs: leagueCreatedMs,
     leagueTeam: leagueTeam,
     leagueTeamName: leagueTeamName,
     parseLeaguePick: parseLeaguePick,

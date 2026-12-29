@@ -6,6 +6,7 @@
 QuickJS(pip install quickjs)가 필요합니다.
 """
 import json
+import re
 import os
 import sys
 
@@ -261,48 +262,62 @@ check('경기 없음 → null', res['none'] is None)
 check('잘못된 맵 → null', res['badMap'] is None)
 check('유효 선수 없으면 빈 팀', res['noValid'] == {'map': 'inf', 'winners': [], 'losers': []}, res['noValid'])
 
-print('7) Service Worker 캐시 버전 v3')
+print('7) Service Worker 캐시 버전 v4 + 보안 규칙 동기화')
 sw_src = open(os.path.join(ROOT, 'sw.js'), encoding='utf-8').read()
-check('CACHE_NAME = star-league-shell-v3', "const CACHE_NAME = 'star-league-shell-v3';" in sw_src)
+check('CACHE_NAME = star-league-shell-v4', "const CACHE_NAME = 'star-league-shell-v4';" in sw_src)
+rules_src = open(os.path.join(ROOT, 'firestore.rules'), encoding='utf-8').read()
+app_src = open(os.path.join(ROOT, 'app.js'), encoding='utf-8').read()
+_m = re.search(r"const RULES_TEXT = `([\s\S]*?)`;", app_src)
+rules_text = _m.group(1) if _m else ''
+check('RULES_TEXT == firestore.rules (바이트 동일)', rules_text == rules_src, (len(rules_text), len(rules_src)))
+_lm = re.search(r"match /league_matches/\{matchId\} \{[\s\S]*?\}", rules_src)
+_rule_block = _lm.group(0) if _lm else ''
+check('league_matches delete 허용', 'allow delete: if true;' in _rule_block, _rule_block)
+check('league_matches create, update validLeagueMatch', 'allow create, update: if validLeagueMatch(request.resource.data);' in _rule_block, _rule_block)
+app_body = app_src[:_m.start()] + app_src[_m.end():]
+check('app.js 자동 시드(ensureLeagueSeed / buildLeagueSchedule / league_seed) 완전 제거',
+      'ensureLeagueSeed' not in app_body and 'buildLeagueSchedule' not in app_body and 'league_seed' not in app_body)
+check('app.js 에 l1~l10 자동 시드 잔재 없음', "doc(db, 'league_matches', m.id)" not in app_body and 'count: 10' not in app_body)
 
-print('8) v3 승부의 신 · 확정 5팀 + 풀리그 10경기 자동 생성')
-res = json.loads(ev('''
+print('8) v4 승부의 신 · 확정 5팀 + 자유 매치 검증/정렬')
+res = json.loads(ev("""
 (() => {
   const L = globalThis.SCLogic;
   const teams = L.LEAGUE_TEAMS;
-  const sched = L.buildLeagueSchedule();
-  const pairs = sched.map(m => [m.teamA, m.teamB].slice().sort().join('-'));
-  const uniquePairs = Array.from(new Set(pairs));
-  const perTeam = {};
-  const rounds = {};
-  sched.forEach(m => {
-    perTeam[m.teamA] = (perTeam[m.teamA] || 0) + 1;
-    perTeam[m.teamB] = (perTeam[m.teamB] || 0) + 1;
-    rounds[m.round] = (rounds[m.round] || 0) + 1;
-  });
-  // 라운드별 휴식 팀
-  const byes = {};
-  for (let r = 1; r <= 5; r++) {
-    const playing = new Set();
-    sched.filter(m => m.round === r).forEach(m => { playing.add(m.teamA); playing.add(m.teamB); });
-    byes[r] = teams.map(t => t.id).filter(id => !playing.has(id));
-  }
-  const sorted = L.sortLeagueMatches(sched.slice().reverse()).map(m => m.id);
-  const filtered = L.filterLeagueMatches([
-    { id: 'l2', order: 2, status: 'closed' },
-    { id: 'l1', order: 1, status: 'open' },
-    { id: 'l3', order: 3, status: 'open' },
-  ], 'open').map(m => m.id);
+  const v = {
+    emptyA: L.validateNewLeagueMatch('', 't5'),
+    emptyB: L.validateNewLeagueMatch('t2', ''),
+    same: L.validateNewLeagueMatch('t2', 't2'),
+    badA: L.validateNewLeagueMatch('x', 't5'),
+    badB: L.validateNewLeagueMatch('t2', 't9'),
+    ok1: L.validateNewLeagueMatch('t2', 't5'),
+    ok2: L.validateNewLeagueMatch('t5', 't2'),
+  };
+  const m1 = L.cleanLeagueMemo('  오늘  20시 · 1차전  ');
+  const m2 = L.cleanLeagueMemo(null);
+  const mLong = L.cleanLeagueMemo('가'.repeat(100));
+  const sorted = L.sortLeagueMatches([
+    { id: 'a', createdAtMs: 1000 },
+    { id: 'c', createdAtMs: 3000 },
+    { id: 'b', createdAtMs: 2000 },
+    { id: 'd', createdAt: { seconds: 2.5 } },
+    { id: 'e' },
+  ]).map(m => m.id);
+  const tie = L.sortLeagueMatches([
+    { id: 'x2', createdAtMs: 1000 },
+    { id: 'x1', createdAtMs: 1000 },
+  ]).map(m => m.id);
   return {
-    teams, sched, ids: sched.map(m => m.id), orders: sched.map(m => m.order),
-    pairCount: uniquePairs.length, perTeam, rounds, byes,
-    sorted, filtered,
-    filterAll: L.filterLeagueMatches(sched, 'all').length,
+    teams, v, m1, m2, mLong, long80: mLong.length, sorted, tie,
+    buildScheduleGone: typeof L.buildLeagueSchedule === 'undefined',
+    filterLabelGone: typeof L.LEAGUE_FILTER_LABEL === 'undefined',
+    created: [L.leagueCreatedMs({ createdAtMs: 5000 }), L.leagueCreatedMs({ createdAt: { seconds: 3 } }), L.leagueCreatedMs(null)],
+    options: L.LEAGUE_SCORE_OPTIONS,
     teamNames: teams.map(t => L.leagueTeamName(t.id)),
     unknown: L.leagueTeamName('nope'),
   };
 })()
-'''))
+"""))
 check('확정 5팀 구성', [(t['id'], t['name'], t['playerIds']) for t in res['teams']] == [
     ('t1', '김성남 / 진성범', ['b_ksn', 'b_jsb']),
     ('t2', '정승용 / 임정현', ['b_jsy', 'b_ijh']),
@@ -310,19 +325,22 @@ check('확정 5팀 구성', [(t['id'], t['name'], t['playerIds']) for t in res['
     ('t4', '강동균 / 지은석', ['b_kdg', 'b_jes']),
     ('t5', '장지훈 / 원상돈', ['b_jjh', 'b_wsd']),
 ], res['teams'])
-check('풀리그 10경기 (5C2)', len(res['sched']) == 10 and res['pairCount'] == 10, res['pairCount'])
-check('경기 ID l1~l10 · order 1~10', res['ids'] == [f'l{i}' for i in range(1, 11)] and res['orders'] == list(range(1, 11)), res['ids'])
-check('모든 팀 4경기씩', res['perTeam'] == {'t1': 4, 't2': 4, 't3': 4, 't4': 4, 't5': 4}, res['perTeam'])
-check('5라운드 × 2경기', res['rounds'] == {'1': 2, '2': 2, '3': 2, '4': 2, '5': 2}, res['rounds'])
-check('라운드마다 휴식 1팀 · 모든 팀이 한 번씩 휴식', sorted([b[0] for b in res['byes'].values()]) == ['t1', 't2', 't3', 't4', 't5'] and all(len(b) == 1 for b in res['byes'].values()), res['byes'])
-check('자기 자신과 대전 없음', all(m['teamA'] != m['teamB'] for m in res['sched']))
-check('시드 기본값: open · winner/score 빈값 · votes {}', all(m['status'] == 'open' and m['winner'] == '' and m['score'] == '' and m['votes'] == {} for m in res['sched']))
-check('sortLeagueMatches order 순 정렬', res['sorted'] == [f'l{i}' for i in range(1, 11)], res['sorted'])
-check('filterLeagueMatches 진행중', res['filtered'] == ['l1', 'l3'], res['filtered'])
-check('filterLeagueMatches 전체 10', res['filterAll'] == 10)
+check('팀A 미선택 거부', '팀A' in res['v']['emptyA'], res['v']['emptyA'])
+check('팀B 미선택 거부', '팀B' in res['v']['emptyB'], res['v']['emptyB'])
+check('같은 팀 중복 매치 거부', res['v']['same'] != '' and '같은 팀' in res['v']['same'], res['v']['same'])
+check('없는 팀 ID 거부', res['v']['badA'] != '' and res['v']['badB'] != '', res['v'])
+check('서로 다른 두 팀 통과 (순서 무관)', res['v']['ok1'] == '' and res['v']['ok2'] == '', res['v'])
+check('메모 정리 (공백 정리 + trim)', res['m1'] == '오늘 20시 · 1차전', repr(res['m1']))
+check('빈 메모 → 빈 문자열', res['m2'] == '', repr(res['m2']))
+check('메모 최대 80자', res['long80'] == 80, res['long80'])
+check('최신 등록순 정렬 (createdAtMs/createdAt.seconds/없음 마지막)', res['sorted'] == ['c', 'd', 'b', 'a', 'e'], res['sorted'])
+check('같은 시각이면 id 내림차순', res['tie'] == ['x2', 'x1'], res['tie'])
+check('leagueCreatedMs 계산', res['created'] == [5000, 3000, 0], res['created'])
+check('10경기 자동 대진 빌더 제거', res['buildScheduleGone'] and res['filterLabelGone'])
+check('투표 선택지 6개', res['options'] == ['a:3:0', 'a:3:1', 'a:3:2', 'b:3:0', 'b:3:1', 'b:3:2'], res['options'])
 check('팀 이름 조회 + unknown', res['teamNames'] == ['김성남 / 진성범', '정승용 / 임정현', '강동원 / 백동협', '강동균 / 지은석', '장지훈 / 원상돈'] and res['unknown'] == '—', res['teamNames'])
 
-print('9) v3 승부의 신 · 3점/1점/0점 채점 + 팀 순위표 + 예측왕 랭킹')
+print('9) v4 승부의 신 · 3점/1점/0점 채점 + 팀 순위표 + 예측왕 랭킹')
 res = json.loads(ev('''
 (() => {
   const L = globalThis.SCLogic;
