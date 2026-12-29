@@ -1,0 +1,73 @@
+rules_version = '2';
+// 스타 승률표 · 승부의 신 — 12인 팀리그 공용 보드
+// · 로그인 없는 링크 공유 앱이라 읽기/쓰기를 팀원에게 개방합니다. (링크를 아는 사람만 접근)
+// · Firestore '테스트 모드'와 달리 이 규칙은 30일 후 만료되지 않습니다.
+// · Firestore 콘솔 → 규칙 탭에 전체 붙여넣고 [게시]하세요.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isCount(v) {
+      return v is int && v >= 0 && v <= 100000;
+    }
+
+    function okText(v, maxLen) {
+      return v is string && v.size() <= maxLen;
+    }
+
+    function validPlayer(d) {
+      return d.name is string && d.name.size() > 0 && d.name.size() <= 20
+        && d.hunter is map && isCount(d.hunter.w) && isCount(d.hunter.l)
+        && d.inf is map && isCount(d.inf.w) && isCount(d.inf.l);
+    }
+
+    function validMatch(d) {
+      return (d.map == 'hunter' || d.map == 'inf')
+        && d.winners is list && d.winners.size() > 0 && d.winners.size() <= 30
+        && d.losers is list && d.losers.size() > 0 && d.losers.size() <= 30
+        && (!('memo' in d) || okText(d.memo, 120));
+    }
+
+    function validPrediction(d) {
+      return (d.map == 'hunter' || d.map == 'inf')
+        && d.teamA is list && d.teamA.size() > 0 && d.teamA.size() <= 30
+        && d.teamB is list && d.teamB.size() > 0 && d.teamB.size() <= 30
+        && (d.status == 'open' || d.status == 'closed')
+        && d.votes is map && d.votes.size() <= 60
+        && (!('memo' in d) || okText(d.memo, 120));
+    }
+
+    // 선수: 추가·삭제 (초기 12명은 앱 첫 실행 시 자동 시드)
+    match /players/{playerId} {
+      allow read: if true;
+      allow create, update: if validPlayer(request.resource.data);
+      allow delete: if true;
+    }
+
+    // 경기 기록: 추가·삭제만 허용 (수정 불가)
+    match /matches/{matchId} {
+      allow read: if true;
+      allow create: if validMatch(request.resource.data);
+      allow update: if false;
+      allow delete: if true;
+    }
+
+    // 승부의 신 예측: 등록·투표·마감·되돌리기
+    match /predictions/{predictionId} {
+      allow read: if true;
+      allow create, update: if validPrediction(request.resource.data);
+      allow delete: if true;
+    }
+
+    // 자동 시드 완료 표시 (중복 시드 방지용 1개 문서)
+    match /meta/{docId} {
+      allow read: if true;
+      allow create, update: if docId == 'seed';
+      allow delete: if false;
+    }
+
+    // 그 밖의 모든 경로는 차단
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
