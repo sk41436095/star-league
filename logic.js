@@ -10,6 +10,30 @@
   const FILTER_LABEL = { all: '종합', hunter: '헌터', inf: '무한' };
   const MEMO_CHIPS = ['점심내기', '커피내기', '복수전', '역전승', '명승부', '연습전'];
 
+  // ── v3 승부의 신 · 5팀 풀리그 (5판 3선승) ──────────────────────────────
+  // 사용자 확정 5팀 (2026-12-29)
+  const LEAGUE_TEAMS = [
+    { id: 't1', name: '김성남 / 진성범', playerIds: ['b_ksn', 'b_jsb'] },
+    { id: 't2', name: '정승용 / 임정현', playerIds: ['b_jsy', 'b_ijh'] },
+    { id: 't3', name: '강동원 / 백동협', playerIds: ['b_kdw', 'b_bdh'] },
+    { id: 't4', name: '강동균 / 지은석', playerIds: ['b_kdg', 'b_jes'] },
+    { id: 't5', name: '장지훈 / 원상돈', playerIds: ['b_jjh', 'b_wsd'] },
+  ];
+
+  // 풀리그 5라운드 대진 (5팀 5C2 = 10경기 · 라운드마다 2경기 + 1팀 휴식, 모든 팀이 라운드당 한 번씩 쉼)
+  const LEAGUE_ROUNDS = [
+    [['t2', 't5'], ['t3', 't4']],
+    [['t1', 't5'], ['t2', 't3']],
+    [['t1', 't4'], ['t3', 't5']],
+    [['t1', 't3'], ['t2', 't4']],
+    [['t1', 't2'], ['t4', 't5']],
+  ];
+
+  // 투표 선택지 6개: 'a:3:0' = A팀이 3:0 승리
+  const LEAGUE_SCORE_OPTIONS = ['a:3:0', 'a:3:1', 'a:3:2', 'b:3:0', 'b:3:1', 'b:3:2'];
+  const LEAGUE_FILTER_LABEL = { all: '전체', open: '진행중', closed: '완료' };
+  const LEAGUE_POINTS = { exact: 3, side: 1, miss: 0 };
+
   // 2026-12-29 기준 확정 초기 전적 (무한 148/148, 헌터 287/287, 총 435/435)
   const SEED_PLAYERS = [
     { code: 'b_kdw', name: '강동원', order: 1, hunter: { w: 26, l: 32 }, inf: { w: 12, l: 12 } },
@@ -438,7 +462,274 @@
     return { map: map, winners: winners.slice(), losers: losers.slice() };
   }
 
+  /* ------------------------------------------------------------------ */
+  /* v3 승부의 신 — 5팀 풀리그 (5판 3선승 · 승리만 +1 / 스코어까지 +3 / 오답 0) */
+  /* ------------------------------------------------------------------ */
+
+  // 5팀 풀리그 기본 대진 10경기 (l1~l10) — Firestore 에 없을 때 자동 시드
+  function buildLeagueSchedule() {
+    const out = [];
+    let n = 0;
+    LEAGUE_ROUNDS.forEach(function (pairs, ri) {
+      pairs.forEach(function (pair) {
+        n += 1;
+        out.push({
+          id: 'l' + n,
+          order: n,
+          round: ri + 1,
+          teamA: pair[0],
+          teamB: pair[1],
+          status: 'open',
+          winner: '',
+          score: '',
+          memo: '',
+          votes: {},
+        });
+      });
+    });
+    return out;
+  }
+
+  function leagueTeam(id) {
+    for (let i = 0; i < LEAGUE_TEAMS.length; i++) {
+      if (LEAGUE_TEAMS[i].id === id) return LEAGUE_TEAMS[i];
+    }
+    return null;
+  }
+
+  function leagueTeamName(id) {
+    const t = leagueTeam(id);
+    return t ? t.name : '—';
+  }
+
+  // 'a:3:1' → { side:'a', winnerGames:3, loserGames:1, score:'3:1' }
+  function parseLeaguePick(pick) {
+    const m = /^(a|b):3:([012])$/.exec(String(pick == null ? '' : pick));
+    if (!m) return null;
+    return { side: m[1], winnerGames: 3, loserGames: Number(m[2]), score: '3:' + m[2] };
+  }
+
+  function leaguePickLabel(pick) {
+    const p = parseLeaguePick(pick);
+    if (!p) return '—';
+    return (p.side === 'a' ? 'A' : 'B') + ' ' + p.score;
+  }
+
+  // 저장된 결과 스코어 '3:1' → 패배팀 세트 수 1 (형식이 아니면 null)
+  function parseLeagueScore(score) {
+    const m = /^3:([012])$/.exec(String(score == null ? '' : score));
+    return m ? Number(m[1]) : null;
+  }
+
+  // 종료된 경기의 A/B 세트 점수. 결과 스코어는 항상 승리팀 기준 '3:n' 으로 저장
+  function leagueScoreLine(match) {
+    if (!match || match.status !== 'closed') return null;
+    const n = parseLeagueScore(match.score);
+    if (n == null) return null;
+    if (match.winner === 'a') return { a: 3, b: n };
+    if (match.winner === 'b') return { a: n, b: 3 };
+    return null;
+  }
+
+  // 채점: 승리팀과 스코어까지 맞추면 3점 · 승리팀만 맞추면 1점 · 실패 0점
+  function gradeLeaguePick(pick, match) {
+    const p = parseLeaguePick(pick);
+    if (!p) return null;
+    if (!match || match.status !== 'closed') return null;
+    if (match.winner !== 'a' && match.winner !== 'b') return null;
+    const n = parseLeagueScore(match.score);
+    if (n == null) return null;
+    if (p.side !== match.winner) return { points: LEAGUE_POINTS.miss, sideCorrect: false, exact: false };
+    if (p.loserGames === n) return { points: LEAGUE_POINTS.exact, sideCorrect: true, exact: true };
+    return { points: LEAGUE_POINTS.side, sideCorrect: true, exact: false };
+  }
+
+  // 경기 1개 투표 집계: A/B 지지율 + 누가 몇 대 몇을 찍었는지 목록
+  function leagueVoteCounts(match, validIds) {
+    const votes = (match && match.votes) || {};
+    const list = [];
+    Object.keys(votes).forEach(function (id) {
+      if (validIds && validIds instanceof Set && !validIds.has(id)) return;
+      const p = parseLeaguePick(votes[id]);
+      if (!p) return;
+      list.push({ id: id, side: p.side, pick: votes[id], score: p.score, loserGames: p.loserGames });
+    });
+    const votersA = list.filter(function (x) { return x.side === 'a'; }).map(function (x) { return x.id; });
+    const votersB = list.filter(function (x) { return x.side === 'b'; }).map(function (x) { return x.id; });
+    const total = list.length;
+    const pctA = total ? Math.round((votersA.length / total) * 100) : 0;
+    return {
+      A: votersA.length,
+      B: votersB.length,
+      total: total,
+      pctA: pctA,
+      pctB: total ? 100 - pctA : 0,
+      votersA: votersA,
+      votersB: votersB,
+      list: list,
+    };
+  }
+
+  // 5팀 리그 순위표: 승수 → 세트득실 → 다득점(세트 득점) → 이름
+  function computeLeagueStandings(matches) {
+    const rows = {};
+    LEAGUE_TEAMS.forEach(function (t) {
+      rows[t.id] = {
+        id: t.id,
+        name: t.name,
+        playerIds: t.playerIds.slice(),
+        w: 0,
+        l: 0,
+        gw: 0,
+        gl: 0,
+        diff: 0,
+        played: 0,
+      };
+    });
+    (matches || []).forEach(function (m) {
+      if (!m || m.status !== 'closed') return;
+      const sc = leagueScoreLine(m);
+      if (!sc) return;
+      const a = rows[m.teamA];
+      const b = rows[m.teamB];
+      if (!a || !b) return;
+      a.played += 1;
+      b.played += 1;
+      a.gw += sc.a;
+      a.gl += sc.b;
+      b.gw += sc.b;
+      b.gl += sc.a;
+      if (m.winner === 'a') {
+        a.w += 1;
+        b.l += 1;
+      } else if (m.winner === 'b') {
+        b.w += 1;
+        a.l += 1;
+      }
+    });
+    const list = LEAGUE_TEAMS.map(function (t) {
+      const r = rows[t.id];
+      r.diff = r.gw - r.gl;
+      return r;
+    });
+    list.sort(function (a, b) {
+      return (
+        b.w - a.w ||
+        b.diff - a.diff ||
+        b.gw - a.gw ||
+        String(a.name).localeCompare(String(b.name), 'ko')
+      );
+    });
+    list.forEach(function (r, i) {
+      r.rank = i + 1;
+    });
+    return list;
+  }
+
+  // 승부의 신 랭킹: 총점 → 완벽 적중(3점) → 승리 적중(1점) → 적중률 → 이름
+  // attempts = 채점된(종료) 경기 중 투표한 경기 수, rate = 적중(3점+1점)/attempts
+  function computeLeagueRanking(players, matches) {
+    const closed = (matches || []).filter(function (m) {
+      return m && m.status === 'closed' && (m.winner === 'a' || m.winner === 'b') && parseLeagueScore(m.score) != null;
+    });
+    const board = (players || []).map(function (p) {
+      return {
+        id: p.id,
+        name: p.name,
+        points: 0,
+        exact: 0,
+        hits: 0,
+        misses: 0,
+        attempts: 0,
+        rate: 0,
+        isTop: false,
+        isLast: false,
+      };
+    });
+    const byId = {};
+    board.forEach(function (r) {
+      byId[r.id] = r;
+    });
+    closed.forEach(function (m) {
+      const votes = m.votes || {};
+      Object.keys(votes).forEach(function (id) {
+        const row = byId[id];
+        if (!row) return;
+        const g = gradeLeaguePick(votes[id], m);
+        if (!g) return;
+        row.attempts += 1;
+        row.points += g.points;
+        if (g.exact) row.exact += 1;
+        else if (g.sideCorrect) row.hits += 1;
+        else row.misses += 1;
+      });
+    });
+    board.forEach(function (r) {
+      r.rate = r.attempts ? (r.exact + r.hits) / r.attempts : 0;
+    });
+    board.sort(function (a, b) {
+      return (
+        b.points - a.points ||
+        b.exact - a.exact ||
+        b.hits - a.hits ||
+        b.rate - a.rate ||
+        String(a.name).localeCompare(String(b.name), 'ko')
+      );
+    });
+    board.forEach(function (r, i) {
+      r.rank = i + 1;
+    });
+    // 참여자(채점된 경기에 투표한 사람) 중 1위 👑 승부의 신, 2명 이상이면 최하위 💀
+    const participants = board.filter(function (r) {
+      return r.attempts > 0;
+    });
+    const topId = participants.length && participants[0].points > 0 ? participants[0].id : null;
+    const lastId = participants.length >= 2 ? participants[participants.length - 1].id : null;
+    board.forEach(function (r) {
+      r.isTop = r.id === topId;
+      r.isLast = r.id === lastId && r.id !== topId;
+    });
+    return board;
+  }
+
+  // 리그 경기 정렬: order(1~10) → id
+  function sortLeagueMatches(matches) {
+    return (matches || []).slice().sort(function (a, b) {
+      const ao = Number(a && a.order);
+      const bo = Number(b && b.order);
+      const an = Number.isFinite(ao) && ao > 0 ? ao : 999;
+      const bn = Number.isFinite(bo) && bo > 0 ? bo : 999;
+      return an - bn || String((a && a.id) || '').localeCompare(String((b && b.id) || ''));
+    });
+  }
+
+  // 필터: all(전체) / open(진행중) / closed(완료)
+  function filterLeagueMatches(matches, filter) {
+    const sorted = sortLeagueMatches(matches);
+    if (filter === 'open') return sorted.filter(function (m) { return m && m.status !== 'closed'; });
+    if (filter === 'closed') return sorted.filter(function (m) { return m && m.status === 'closed'; });
+    return sorted;
+  }
+
   root.SCLogic = {
+    LEAGUE_TEAMS: LEAGUE_TEAMS,
+    LEAGUE_ROUNDS: LEAGUE_ROUNDS,
+    LEAGUE_SCORE_OPTIONS: LEAGUE_SCORE_OPTIONS,
+    LEAGUE_FILTER_LABEL: LEAGUE_FILTER_LABEL,
+    LEAGUE_POINTS: LEAGUE_POINTS,
+    buildLeagueSchedule: buildLeagueSchedule,
+    leagueTeam: leagueTeam,
+    leagueTeamName: leagueTeamName,
+    parseLeaguePick: parseLeaguePick,
+    leaguePickLabel: leaguePickLabel,
+    parseLeagueScore: parseLeagueScore,
+    leagueScoreLine: leagueScoreLine,
+    gradeLeaguePick: gradeLeaguePick,
+    leagueVoteCounts: leagueVoteCounts,
+    computeLeagueStandings: computeLeagueStandings,
+    computeLeagueRanking: computeLeagueRanking,
+    sortLeagueMatches: sortLeagueMatches,
+    filterLeagueMatches: filterLeagueMatches,
     MAP_KEYS: MAP_KEYS,
     MAP_LABEL: MAP_LABEL,
     FILTER_LABEL: FILTER_LABEL,

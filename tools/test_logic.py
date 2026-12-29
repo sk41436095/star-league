@@ -261,9 +261,184 @@ check('경기 없음 → null', res['none'] is None)
 check('잘못된 맵 → null', res['badMap'] is None)
 check('유효 선수 없으면 빈 팀', res['noValid'] == {'map': 'inf', 'winners': [], 'losers': []}, res['noValid'])
 
-print('7) Service Worker 캐시 버전 v2')
+print('7) Service Worker 캐시 버전 v3')
 sw_src = open(os.path.join(ROOT, 'sw.js'), encoding='utf-8').read()
-check('CACHE_NAME = star-league-shell-v2', "const CACHE_NAME = 'star-league-shell-v2';" in sw_src)
+check('CACHE_NAME = star-league-shell-v3', "const CACHE_NAME = 'star-league-shell-v3';" in sw_src)
+
+print('8) v3 승부의 신 · 확정 5팀 + 풀리그 10경기 자동 생성')
+res = json.loads(ev('''
+(() => {
+  const L = globalThis.SCLogic;
+  const teams = L.LEAGUE_TEAMS;
+  const sched = L.buildLeagueSchedule();
+  const pairs = sched.map(m => [m.teamA, m.teamB].slice().sort().join('-'));
+  const uniquePairs = Array.from(new Set(pairs));
+  const perTeam = {};
+  const rounds = {};
+  sched.forEach(m => {
+    perTeam[m.teamA] = (perTeam[m.teamA] || 0) + 1;
+    perTeam[m.teamB] = (perTeam[m.teamB] || 0) + 1;
+    rounds[m.round] = (rounds[m.round] || 0) + 1;
+  });
+  // 라운드별 휴식 팀
+  const byes = {};
+  for (let r = 1; r <= 5; r++) {
+    const playing = new Set();
+    sched.filter(m => m.round === r).forEach(m => { playing.add(m.teamA); playing.add(m.teamB); });
+    byes[r] = teams.map(t => t.id).filter(id => !playing.has(id));
+  }
+  const sorted = L.sortLeagueMatches(sched.slice().reverse()).map(m => m.id);
+  const filtered = L.filterLeagueMatches([
+    { id: 'l2', order: 2, status: 'closed' },
+    { id: 'l1', order: 1, status: 'open' },
+    { id: 'l3', order: 3, status: 'open' },
+  ], 'open').map(m => m.id);
+  return {
+    teams, sched, ids: sched.map(m => m.id), orders: sched.map(m => m.order),
+    pairCount: uniquePairs.length, perTeam, rounds, byes,
+    sorted, filtered,
+    filterAll: L.filterLeagueMatches(sched, 'all').length,
+    teamNames: teams.map(t => L.leagueTeamName(t.id)),
+    unknown: L.leagueTeamName('nope'),
+  };
+})()
+'''))
+check('확정 5팀 구성', [(t['id'], t['name'], t['playerIds']) for t in res['teams']] == [
+    ('t1', '김성남 / 진성범', ['b_ksn', 'b_jsb']),
+    ('t2', '정승용 / 임정현', ['b_jsy', 'b_ijh']),
+    ('t3', '강동원 / 백동협', ['b_kdw', 'b_bdh']),
+    ('t4', '강동균 / 지은석', ['b_kdg', 'b_jes']),
+    ('t5', '장지훈 / 원상돈', ['b_jjh', 'b_wsd']),
+], res['teams'])
+check('풀리그 10경기 (5C2)', len(res['sched']) == 10 and res['pairCount'] == 10, res['pairCount'])
+check('경기 ID l1~l10 · order 1~10', res['ids'] == [f'l{i}' for i in range(1, 11)] and res['orders'] == list(range(1, 11)), res['ids'])
+check('모든 팀 4경기씩', res['perTeam'] == {'t1': 4, 't2': 4, 't3': 4, 't4': 4, 't5': 4}, res['perTeam'])
+check('5라운드 × 2경기', res['rounds'] == {'1': 2, '2': 2, '3': 2, '4': 2, '5': 2}, res['rounds'])
+check('라운드마다 휴식 1팀 · 모든 팀이 한 번씩 휴식', sorted([b[0] for b in res['byes'].values()]) == ['t1', 't2', 't3', 't4', 't5'] and all(len(b) == 1 for b in res['byes'].values()), res['byes'])
+check('자기 자신과 대전 없음', all(m['teamA'] != m['teamB'] for m in res['sched']))
+check('시드 기본값: open · winner/score 빈값 · votes {}', all(m['status'] == 'open' and m['winner'] == '' and m['score'] == '' and m['votes'] == {} for m in res['sched']))
+check('sortLeagueMatches order 순 정렬', res['sorted'] == [f'l{i}' for i in range(1, 11)], res['sorted'])
+check('filterLeagueMatches 진행중', res['filtered'] == ['l1', 'l3'], res['filtered'])
+check('filterLeagueMatches 전체 10', res['filterAll'] == 10)
+check('팀 이름 조회 + unknown', res['teamNames'] == ['김성남 / 진성범', '정승용 / 임정현', '강동원 / 백동협', '강동균 / 지은석', '장지훈 / 원상돈'] and res['unknown'] == '—', res['teamNames'])
+
+print('9) v3 승부의 신 · 3점/1점/0점 채점 + 팀 순위표 + 예측왕 랭킹')
+res = json.loads(ev('''
+(() => {
+  const L = globalThis.SCLogic;
+  const players = L.SEED_PLAYERS.map(p => ({ id: p.code, ...p }));
+  const valid = new Set(players.map(p => p.id));
+  const closed = (winner, score) => ({ status: 'closed', winner, score });
+  // 채점 단위
+  const g1 = L.gradeLeaguePick('a:3:0', closed('a', '3:0'));
+  const g2 = L.gradeLeaguePick('a:3:1', closed('a', '3:0'));
+  const g3 = L.gradeLeaguePick('b:3:2', closed('a', '3:2'));
+  const g4 = L.gradeLeaguePick('b:3:1', closed('b', '3:1'));
+  const g5 = L.gradeLeaguePick('b:3:0', closed('b', '3:1'));
+  const gOpen = L.gradeLeaguePick('a:3:0', { status: 'open', winner: '', score: '' });
+  const gBadPick = L.gradeLeaguePick('a:2:0', closed('a', '3:0'));
+  const pOk = L.parseLeaguePick('a:3:2');
+  const pBad = L.parseLeaguePick('a:4:2');
+  const lineB = L.leagueScoreLine({ status: 'closed', winner: 'b', score: '3:1' });
+  const lineA = L.leagueScoreLine({ status: 'closed', winner: 'a', score: '3:0' });
+  const lineOpen = L.leagueScoreLine({ status: 'open', winner: '', score: '' });
+  const label = L.leaguePickLabel('b:3:2');
+  const cnt = L.leagueVoteCounts({ votes: { b_kdw: 'a:3:0', b_ksn: 'b:3:1', b_ktw: 'b:3:2', ghost: 'a:3:0', bad: 'zzz' } }, valid);
+  return { g1, g2, g3, g4, g5, gOpen, gBadPick, pOk, pBad, lineB, lineA, lineOpen, label, cnt,
+           options: L.LEAGUE_SCORE_OPTIONS };
+})()
+'''))
+check('스코어까지 정확 → 3점', res['g1'] == {'points': 3, 'sideCorrect': True, 'exact': True}, res['g1'])
+check('승리만 맞추면 1점', res['g2'] == {'points': 1, 'sideCorrect': True, 'exact': False} and res['g5'] == {'points': 1, 'sideCorrect': True, 'exact': False}, res['g2'])
+check('승리 못 맞히면 0점', res['g3'] == {'points': 0, 'sideCorrect': False, 'exact': False}, res['g3'])
+check('B팀 승리 3:1 정확 적중 3점', res['g4'] == {'points': 3, 'sideCorrect': True, 'exact': True}, res['g4'])
+check('종료 전 경기 / 잘못된 pick → null', res['gOpen'] is None and res['gBadPick'] is None)
+check('pick 파싱', res['pOk'] == {'side': 'a', 'winnerGames': 3, 'loserGames': 2, 'score': '3:2'} and res['pBad'] is None, res['pOk'])
+check('점수 표시 A/B 관점 (B 3:1 → A1:B3)', res['lineB'] == {'a': 1, 'b': 3} and res['lineA'] == {'a': 3, 'b': 0} and res['lineOpen'] is None, (res['lineB'], res['lineA']))
+check('픽 라벨', res['label'] == 'B 3:2', res['label'])
+check('투표 선택지 6개', res['options'] == ['a:3:0', 'a:3:1', 'a:3:2', 'b:3:0', 'b:3:1', 'b:3:2'], res['options'])
+check('투표 집계 (ghost 제외 · 1:2 → 33/67)', res['cnt']['A'] == 1 and res['cnt']['B'] == 2 and res['cnt']['total'] == 3 and res['cnt']['pctA'] == 33 and res['cnt']['pctB'] == 67, res['cnt'])
+
+res = json.loads(ev('''
+(() => {
+  const L = globalThis.SCLogic;
+  const res = [
+    { id: 'l1', status: 'closed', teamA: 't2', teamB: 't5', winner: 'b', score: '3:1' },
+    { id: 'l2', status: 'closed', teamA: 't3', teamB: 't4', winner: 'a', score: '3:0' },
+    { id: 'l3', status: 'closed', teamA: 't1', teamB: 't5', winner: 'a', score: '3:2' },
+    { id: 'l4', status: 'closed', teamA: 't2', teamB: 't3', winner: 'b', score: '3:0' },
+    { id: 'l5', status: 'closed', teamA: 't1', teamB: 't4', winner: 'b', score: '3:1' },
+    { id: 'l6', status: 'closed', teamA: 't3', teamB: 't5', winner: 'a', score: '3:1' },
+    { id: 'l7', status: 'closed', teamA: 't1', teamB: 't3', winner: 'b', score: '3:2' },
+    { id: 'l8', status: 'closed', teamA: 't2', teamB: 't4', winner: 'a', score: '3:2' },
+    { id: 'l9', status: 'closed', teamA: 't1', teamB: 't2', winner: 'a', score: '3:0' },
+    { id: 'l10', status: 'open', teamA: 't4', teamB: 't5', winner: '', score: '' },
+  ];
+  const table = L.computeLeagueStandings(res);
+  // 다득점(세트 득점) 타이브레이크: t1(gw4) vs t2(gw3), 승수·득실 동일
+  const tie = L.computeLeagueStandings([
+    { status: 'closed', teamA: 't1', teamB: 't5', winner: 'a', score: '3:1' },
+    { status: 'closed', teamA: 't1', teamB: 't4', winner: 'b', score: '3:1' },
+    { status: 'closed', teamA: 't2', teamB: 't5', winner: 'a', score: '3:0' },
+    { status: 'closed', teamA: 't2', teamB: 't3', winner: 'b', score: '3:0' },
+  ]);
+  // 득실 타이브레이크: t1(+3) vs t2(+2), 승수 동일
+  const tieDiff = L.computeLeagueStandings([
+    { status: 'closed', teamA: 't1', teamB: 't4', winner: 'a', score: '3:0' },
+    { status: 'closed', teamA: 't2', teamB: 't4', winner: 'a', score: '3:1' },
+  ]);
+  return { table, tie: tie.map(r => r.id), tieDiff: tieDiff.map(r => r.id) };
+})()
+'''))
+table = res['table']
+check('리그 순위 1~5위: t3 → t1 → t5 → t4 → t2', [r['id'] for r in table] == ['t3', 't1', 't5', 't4', 't2'], [(r['id'], r['w'], r['l'], r['diff']) for r in table])
+by = {r['id']: r for r in table}
+check('t3 4승 0패 · 12-3 · +9 · 4경기', by['t3']['w'] == 4 and by['t3']['l'] == 0 and by['t3']['gw'] == 12 and by['t3']['gl'] == 3 and by['t3']['diff'] == 9 and by['t3']['played'] == 4, by['t3'])
+check('t1 2승 2패 · 9-8 · +1', by['t1']['w'] == 2 and by['t1']['l'] == 2 and by['t1']['gw'] == 9 and by['t1']['gl'] == 8 and by['t1']['diff'] == 1, by['t1'])
+check('t2 1승 3패 · 4-11 · -7', by['t2']['w'] == 1 and by['t2']['l'] == 3 and by['t2']['gw'] == 4 and by['t2']['gl'] == 11 and by['t2']['diff'] == -7, by['t2'])
+check('t5 1승 2패 6-7 -1 · t4 1승 2패 5-7 -2 (득실 순)', by['t5']['w'] == 1 and by['t5']['l'] == 2 and by['t5']['diff'] == -1 and by['t4']['w'] == 1 and by['t4']['l'] == 2 and by['t4']['diff'] == -2, (by['t5'], by['t4']))
+check('순위 번호 1~5', [r['rank'] for r in table] == [1, 2, 3, 4, 5])
+check('다득점 타이브레이크 (승수·득실 같으면 세트 득점 많은 t1 위)', res['tie'] == ['t3', 't4', 't1', 't2', 't5'], res['tie'])
+check('세트 득실 타이브레이크 (+3 > +2)', res['tieDiff'][:2] == ['t1', 't2'] and res['tieDiff'][2:] == ['t3', 't5', 't4'], res['tieDiff'])
+
+res = json.loads(ev('''
+(() => {
+  const L = globalThis.SCLogic;
+  const players = L.SEED_PLAYERS.map(p => ({ id: p.code, ...p }));
+  const matches = [
+    { id: 'l1', status: 'closed', teamA: 't2', teamB: 't5', winner: 'b', score: '3:1',
+      votes: { b_kdw: 'b:3:1', b_ksn: 'b:3:0', b_ktw: 'a:3:0', b_wsd: 'b:3:2', ghost: 'b:3:1' } },
+    { id: 'l2', status: 'closed', teamA: 't3', teamB: 't4', winner: 'a', score: '3:0',
+      votes: { b_kdw: 'a:3:0', b_ksn: 'a:3:0', b_ktw: 'a:3:1' } },
+    { id: 'l3', status: 'open', teamA: 't1', teamB: 't5', winner: '', score: '', votes: { b_kdw: 'a:3:2', b_ijh: 'b:3:1' } },
+  ];
+  const board = L.computeLeagueRanking(players, matches);
+  const get = (id) => board.find(r => r.id === id);
+  // 0점 참여자만 있을 때 / 참여자 1명일 때 배지
+  const wrongOnly = L.computeLeagueRanking(players, [
+    { status: 'closed', winner: 'a', score: '3:0', votes: { b_kdw: 'b:3:0' } },
+  ]);
+  const oneParticipant = L.computeLeagueRanking(players, [
+    { status: 'closed', winner: 'a', score: '3:0', votes: { b_kdw: 'a:3:0' } },
+  ]);
+  return {
+    board: board.slice(0, 5), count: board.length,
+    kdw: get('b_kdw'), ksn: get('b_ksn'), wsd: get('b_wsd'), ktw: get('b_ktw'), ijh: get('b_ijh'), cjh: get('b_cjh'),
+    wrongTop: wrongOnly.find(r => r.id === 'b_kdw'),
+    oneTop: oneParticipant.find(r => r.id === 'b_kdw'),
+    oneLastCount: oneParticipant.filter(r => r.isLast).length,
+  };
+})()
+'''))
+check('랭킹 12명 전체', res['count'] == 12)
+check('1위 강동원 6점 (완벽 2회 · 1점 0회 · 100% · 2경기) 👑', res['kdw']['points'] == 6 and res['kdw']['exact'] == 2 and res['kdw']['hits'] == 0 and res['kdw']['attempts'] == 2 and res['kdw']['rate'] == 1 and res['kdw']['isTop'] and res['kdw']['rank'] == 1, res['kdw'])
+check('김성남 4점 (완벽 1 · 1점 1 · 100% · 2경기)', res['ksn']['points'] == 4 and res['ksn']['exact'] == 1 and res['ksn']['hits'] == 1 and res['ksn']['attempts'] == 2 and res['ksn']['rate'] == 1, res['ksn'])
+check('원상돈 1점 (1점 1 · 100% · 1경기) > 김태완 1점 (1점 1 · 50% · 2경기)', res['wsd']['points'] == 1 and res['wsd']['attempts'] == 1 and res['ktw']['points'] == 1 and res['ktw']['attempts'] == 2 and res['ktw']['rate'] == 0.5 and res['wsd']['rank'] < res['ktw']['rank'], (res['wsd'], res['ktw']))
+check('진행중 경기 투표는 랭킹 참여 경기수에 미포함 (임정현 0경기)', res['ijh']['attempts'] == 0 and res['ijh']['points'] == 0, res['ijh'])
+check('최하위(참여자 2명 이상) = 김태완 💀', res['ktw']['isLast'] is True and res['kdw']['isLast'] is False, res['ktw'])
+check('0점만 받은 참여자는 👑 없음', res['wrongTop']['attempts'] == 1 and res['wrongTop']['isTop'] is False and res['wrongTop']['isLast'] is False, res['wrongTop'])
+check('참여자 1명이면 💀 없음', res['oneTop']['isTop'] is True and res['oneLastCount'] == 0, (res['oneTop'], res['oneLastCount']))
+check('정렬: 강동원 → 김성남 → 원상돈 → 김태완', [r['id'] for r in res['board'][:4]] == ['b_kdw', 'b_ksn', 'b_wsd', 'b_ktw'], [r['id'] for r in res['board'][:4]])
 
 print()
 if failures:

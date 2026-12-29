@@ -1,5 +1,5 @@
 rules_version = '2';
-// 스타 승률표 · 승부의 신 — 12인 팀리그 공용 보드
+// 스타 승률표 · 승부의 신 — 12인 팀리그 공용 보드 (v3 · 5팀 풀리그)
 // · 로그인 없는 링크 공유 앱이라 읽기/쓰기를 팀원에게 개방합니다. (링크를 아는 사람만 접근)
 // · Firestore '테스트 모드'와 달리 이 규칙은 30일 후 만료되지 않습니다.
 // · Firestore 콘솔 → 규칙 탭에 전체 붙여넣고 [게시]하세요.
@@ -36,6 +36,22 @@ service cloud.firestore {
         && (!('memo' in d) || okText(d.memo, 120));
     }
 
+    function isTeamId(v) {
+      return v == 't1' || v == 't2' || v == 't3' || v == 't4' || v == 't5';
+    }
+
+    // 승부의 신 v3 · 5팀 풀리그 경기 문서
+    // teamA/teamB: 확정 5팀 ID('t1'~'t5'), winner: ''|'a'|'b', score: ''|'3:0'|'3:1'|'3:2'
+    // votes: { playerId: 'a:3:0' | 'a:3:1' | 'a:3:2' | 'b:3:0' | 'b:3:1' | 'b:3:2' }
+    function validLeagueMatch(d) {
+      return isTeamId(d.teamA) && isTeamId(d.teamB) && d.teamA != d.teamB
+        && (d.status == 'open' || d.status == 'closed')
+        && (d.winner == '' || d.winner == 'a' || d.winner == 'b')
+        && (d.score == '' || d.score == '3:0' || d.score == '3:1' || d.score == '3:2')
+        && d.votes is map && d.votes.size() <= 60
+        && (!('memo' in d) || okText(d.memo, 120));
+    }
+
     // 선수: 추가·삭제 (초기 12명은 앱 첫 실행 시 자동 시드)
     match /players/{playerId} {
       allow read: if true;
@@ -51,17 +67,25 @@ service cloud.firestore {
       allow delete: if true;
     }
 
-    // 승부의 신 예측: 등록·투표·마감·되돌리기
+    // 승부의 신 예전 자유 예측(데이터 보존용 · v3 앱에서는 사용하지 않음)
     match /predictions/{predictionId} {
       allow read: if true;
       allow create, update: if validPrediction(request.resource.data);
       allow delete: if true;
     }
 
-    // 자동 시드 완료 표시 (중복 시드 방지용 1개 문서)
+    // 승부의 신 v3 · 5팀 풀리그 10경기 (l1~l10 고정 ID · 앱에서 삭제 불가)
+    // 투표·결과 확정(closed)·결과 되돌리기(open) 모두 update 로 처리
+    match /league_matches/{matchId} {
+      allow read: if true;
+      allow create, update: if validLeagueMatch(request.resource.data);
+      allow delete: if false;
+    }
+
+    // 자동 시드 완료 표시 (중복 시드 방지용 문서: 시드 1개 + 리그 시드 1개)
     match /meta/{docId} {
       allow read: if true;
-      allow create, update: if docId == 'seed';
+      allow create, update: if docId == 'seed' || docId == 'league_seed';
       allow delete: if false;
     }
 

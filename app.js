@@ -22,16 +22,8 @@ const {
   SEED_PLAYERS,
   computeStats,
   rankPlayers,
-  teamWinRate,
-  calcOdds,
-  roleLabel,
-  voteCounts,
-  predictionOutcome,
-  computeOracleRanking,
   validateNewMatch,
-  validateNewPrediction,
   formatWhen,
-  pctText,
   rateText,
   cleanName,
   genId,
@@ -41,6 +33,19 @@ const {
   applyMemoChip,
   latestMatch,
   rematchFrom,
+  LEAGUE_SCORE_OPTIONS,
+  LEAGUE_FILTER_LABEL,
+  buildLeagueSchedule,
+  leagueTeamName,
+  parseLeaguePick,
+  leaguePickLabel,
+  gradeLeaguePick,
+  leagueVoteCounts,
+  computeLeagueStandings,
+  computeLeagueRanking,
+  sortLeagueMatches,
+  filterLeagueMatches,
+  leagueScoreLine,
 } = L;
 
 /* ------------------------------------------------------------------ */
@@ -61,7 +66,7 @@ const fbApp = initializeApp(firebaseConfig);
 const db = getFirestore(fbApp);
 
 const RULES_TEXT = `rules_version = '2';
-// 스타 승률표 · 승부의 신 — 12인 팀리그 공용 보드
+// 스타 승률표 · 승부의 신 — 12인 팀리그 공용 보드 (v3 · 5팀 풀리그)
 // · 로그인 없는 링크 공유 앱이라 읽기/쓰기를 팀원에게 개방합니다. (링크를 아는 사람만 접근)
 // · Firestore '테스트 모드'와 달리 이 규칙은 30일 후 만료되지 않습니다.
 // · Firestore 콘솔 → 규칙 탭에 전체 붙여넣고 [게시]하세요.
@@ -98,6 +103,22 @@ service cloud.firestore {
         && (!('memo' in d) || okText(d.memo, 120));
     }
 
+    function isTeamId(v) {
+      return v == 't1' || v == 't2' || v == 't3' || v == 't4' || v == 't5';
+    }
+
+    // 승부의 신 v3 · 5팀 풀리그 경기 문서
+    // teamA/teamB: 확정 5팀 ID('t1'~'t5'), winner: ''|'a'|'b', score: ''|'3:0'|'3:1'|'3:2'
+    // votes: { playerId: 'a:3:0' | 'a:3:1' | 'a:3:2' | 'b:3:0' | 'b:3:1' | 'b:3:2' }
+    function validLeagueMatch(d) {
+      return isTeamId(d.teamA) && isTeamId(d.teamB) && d.teamA != d.teamB
+        && (d.status == 'open' || d.status == 'closed')
+        && (d.winner == '' || d.winner == 'a' || d.winner == 'b')
+        && (d.score == '' || d.score == '3:0' || d.score == '3:1' || d.score == '3:2')
+        && d.votes is map && d.votes.size() <= 60
+        && (!('memo' in d) || okText(d.memo, 120));
+    }
+
     // 선수: 추가·삭제 (초기 12명은 앱 첫 실행 시 자동 시드)
     match /players/{playerId} {
       allow read: if true;
@@ -113,17 +134,25 @@ service cloud.firestore {
       allow delete: if true;
     }
 
-    // 승부의 신 예측: 등록·투표·마감·되돌리기
+    // 승부의 신 예전 자유 예측(데이터 보존용 · v3 앱에서는 사용하지 않음)
     match /predictions/{predictionId} {
       allow read: if true;
       allow create, update: if validPrediction(request.resource.data);
       allow delete: if true;
     }
 
-    // 자동 시드 완료 표시 (중복 시드 방지용 1개 문서)
+    // 승부의 신 v3 · 5팀 풀리그 10경기 (l1~l10 고정 ID · 앱에서 삭제 불가)
+    // 투표·결과 확정(closed)·결과 되돌리기(open) 모두 update 로 처리
+    match /league_matches/{matchId} {
+      allow read: if true;
+      allow create, update: if validLeagueMatch(request.resource.data);
+      allow delete: if false;
+    }
+
+    // 자동 시드 완료 표시 (중복 시드 방지용 문서: 시드 1개 + 리그 시드 1개)
     match /meta/{docId} {
       allow read: if true;
-      allow create, update: if docId == 'seed';
+      allow create, update: if docId == 'seed' || docId == 'league_seed';
       allow delete: if false;
     }
 
@@ -162,8 +191,8 @@ function writeStored(key, value) {
 const state = {
   players: [],
   matches: [],
-  predictions: [],
-  loaded: { players: false, matches: false, predictions: false },
+  league: [],
+  loaded: { players: false, matches: false, league: false },
   seeding: true,
   conn: 'connecting',
   connError: '',
@@ -173,14 +202,15 @@ const state = {
   myId: readStored(LS_MY),
   record: { map: 'hunter', winners: [], losers: [], memo: '' },
   lastRecord: null,
-  pred: { map: 'hunter', teamA: [], teamB: [], memo: '', open: null },
+  leagueView: { filter: 'all', resultOpen: null, memoEdit: null, memoDraft: '' },
   playerNewName: '',
   pendingDelete: null,
   modal: null,
 };
 
-const cacheFlag = { players: null, matches: null, predictions: null };
+const cacheFlag = { players: null, matches: null, league: null };
 let seedAttempted = false;
+let leagueSeedAttempted = false;
 let deferredPrompt = null;
 
 /* ------------------------------------------------------------------ */
@@ -214,19 +244,6 @@ function matchMs(m) {
   return Number.isFinite(s) ? s * 1000 : 0;
 }
 
-function predMs(p) {
-  const t = Number(p && p.createdAtMs);
-  if (Number.isFinite(t) && t > 0) return t;
-  const s = p && p.createdAt && Number(p.createdAt.seconds);
-  return Number.isFinite(s) ? s * 1000 : 0;
-}
-
-function predClosedMs(p) {
-  const t = Number(p && p.closedAtMs);
-  if (Number.isFinite(t) && t > 0) return t;
-  return predMs(p);
-}
-
 function namesOf(ids, snapshot) {
   const pm = playerMap();
   return (Array.isArray(ids) ? ids : []).map((id, i) => {
@@ -239,19 +256,6 @@ function namesOf(ids, snapshot) {
 function nameOf(id) {
   const p = playerMap()[id];
   return p ? p.name : '삭제된 선수';
-}
-
-function predOdds(pred) {
-  const o = pred && pred.odds;
-  const pick = (side) => {
-    const x = o && o[side];
-    if (x && Number.isFinite(Number(x.points))) {
-      const role = x.role === 'fav' || x.role === 'dog' ? x.role : 'even';
-      return { points: Number(x.points), role };
-    }
-    return { points: 10, role: 'even' };
-  };
-  return { A: pick('A'), B: pick('B') };
 }
 
 function friendlyError(e) {
@@ -712,314 +716,299 @@ function renderRecord() {
       <p class="tiny">💡 <b>리매치 3초 컷!</b> 방금 끝난 판과 멤버가 같으면 <b>↩ 방금 멤버 그대로</b>, 승패가 뒤바뀌면 <b>⇄ 승·패 뒤집기</b> 한 번이면 끝나요.</p>
       <p class="tiny">💡 <b>팀전도 한 번에!</b> 3:3 팀전이면 승리팀 3명, 패배팀 3명을 각각 탭해 한 경기로 저장하세요.</p>
       <p class="tiny">💡 다른 팀에 이미 고른 선수를 탭하면 그 팀으로 <b>자동 이동</b>합니다.</p>
-      <p class="tiny">💡 잘못 기록한 경기는 <b>순위표 탭 → 최근 경기</b>에서 두 번 탭해서 삭제할 수 있어요. (승부의 신으로 마감된 경기는 승부의 신 탭에서 '마감 취소')</p>
+      <p class="tiny">💡 잘못 기록한 경기는 <b>순위표 탭 → 최근 경기</b>에서 두 번 탭해서 삭제할 수 있어요. 5팀 풀리그(3선승) 결과는 <b>승부의 신</b> 탭에 따로 기록되고, 개인 맵별 전적에는 자동 합산되지 않아요.</p>
     </div>
   </section>`;
 }
 
 /* ------------------------------------------------------------------ */
-/* Render — oracle tab                                                 */
+/* Render — oracle tab (v3: 5팀 풀리그 5판 3선승)                        */
 /* ------------------------------------------------------------------ */
 
-function isPredFormOpen() {
-  if (state.pred.open != null) return !!state.pred.open;
-  const openCount = state.predictions.filter((p) => p.status === 'open').length;
-  return openCount === 0;
+function leagueValidIds() {
+  return new Set(state.players.map((p) => p.id));
 }
 
-function oddsPreviewHtml(S, mapKey, teamA, teamB) {
-  if (!teamA.length || !teamB.length) {
-    return `<div class="odds-preview empty">양 팀 선수를 선택하면 평균 승률과 배당이 자동 계산됩니다.</div>`;
-  }
-  const rateA = teamWinRate(teamA, S, mapKey);
-  const rateB = teamWinRate(teamB, S, mapKey);
-  const odds = calcOdds(rateA, rateB);
-  if (!odds) return '';
-  return `<div class="odds-preview">
-    <div class="odds-team a">
-      <span class="ot-name">A팀</span>
-      <span class="ot-rate">평균 ${pctText(rateA)}</span>
-      <span class="odds-chip ${odds.A.role}">${roleLabel(odds.A.role)} +${odds.A.points}점</span>
+function leagueOrderIndex(id) {
+  const i = state.players.findIndex((p) => p.id === id);
+  return i === -1 ? 999 : i;
+}
+
+function leagueVotersHtml(match) {
+  const validIds = leagueValidIds();
+  const cnt = leagueVoteCounts(match, validIds);
+  const list = cnt.list.slice().sort((a, b) => leagueOrderIndex(a.id) - leagueOrderIndex(b.id));
+  if (!list.length) return '<span class="voter-none">아직 아무도 예측하지 않았어요</span>';
+  const closed = match.status === 'closed';
+  return list
+    .map((v) => {
+      const name = nameOf(v.id);
+      const g = closed ? gradeLeaguePick(v.pick, match) : null;
+      const cls = ['voter-chip', v.side];
+      let gradeHtml = '';
+      if (g) {
+        cls.push('graded', g.points === 3 ? 'g3' : g.points === 1 ? 'g1' : 'g0');
+        const gText = g.points === 3 ? '+3 🎯' : g.points === 1 ? '+1 ✓' : '0';
+        gradeHtml = `<b class="grade">${gText}</b>`;
+      }
+      return `<span class="${cls.join(' ')}">${escapeHtml(name)}: ${escapeHtml(v.score)}${gradeHtml}</span>`;
+    })
+    .join('');
+}
+
+function leagueVoteBoxHtml(match) {
+  const validIds = leagueValidIds();
+  const cnt = leagueVoteCounts(match, validIds);
+  const aW = Math.max(0, Math.min(100, cnt.pctA));
+  const bW = 100 - aW;
+  return `<div class="vote-box league-vote-box">
+    <div class="vote-head">
+      <span class="vote-title">🗳️ 실시간 예측 현황</span>
+      <span class="vote-total">총 ${cnt.total}표</span>
     </div>
-    <div class="odds-vs">VS</div>
-    <div class="odds-team b">
-      <span class="ot-name">B팀</span>
-      <span class="ot-rate">평균 ${pctText(rateB)}</span>
-      <span class="odds-chip ${odds.B.role}">${roleLabel(odds.B.role)} +${odds.B.points}점</span>
+    <div class="vote-bar" role="img" aria-label="A팀 ${cnt.pctA}%, B팀 ${cnt.pctB}%">
+      <span class="vote-fill a" style="width:${cnt.total ? aW : 0}%"></span>
+      <span class="vote-fill b" style="width:${cnt.total ? bW : 0}%"></span>
     </div>
-    <div class="odds-note">기준: ${MAP_LABEL[mapKey]} 맵 평균 승률 · 정배 +10점 / 언더독 +15~25점 / 호각 +12점</div>
+    <div class="vote-counts">
+      <span class="vc a">A ${cnt.A}표 · ${cnt.pctA}%</span>
+      <span class="vc b">${cnt.pctB}% · ${cnt.B}표 B</span>
+    </div>
+    <div class="voters league-voters">${leagueVotersHtml(match)}</div>
   </div>`;
 }
 
-function renderOracleForm(S) {
-  const f = state.pred;
-  const mapKey = f.map === 'inf' ? 'inf' : 'hunter';
-  const err = validateNewPrediction(mapKey, f.teamA, f.teamB);
-  const valid = !err;
-  const players = sortedPlayers();
-
-  const chips = (team) =>
-    players
-      .map((p) => {
-        const mine = team === 'teamA' ? f.teamA : f.teamB;
-        const other = team === 'teamA' ? f.teamB : f.teamA;
-        const sel = mine.indexOf(p.id) !== -1;
-        const inOther = other.indexOf(p.id) !== -1;
-        const cls = ['pchip', sel ? ('on ' + (team === 'teamA' ? 'team-a' : 'team-b')) : '', inOther ? 'other' : ''].join(' ').replace(/\s+/g, ' ').trim();
-        return `<button type="button" class="${cls}" data-action="toggle-pred-pick" data-team="${team}" data-id="${escapeHtml(p.id)}" aria-pressed="${sel}">
-          <span class="pchip-name">${escapeHtml(p.name)}</span>
-        </button>`;
+function leagueScoreButtonsHtml(match, action, mine) {
+  const sideRow = (side) => {
+    const teamId = side === 'a' ? match.teamA : match.teamB;
+    const label = side === 'a' ? 'A' : 'B';
+    const btns = LEAGUE_SCORE_OPTIONS.filter((pick) => pick.indexOf(side + ':') === 0)
+      .map((pick) => {
+        const p = parseLeaguePick(pick);
+        const on = action === 'league-vote' && mine === pick;
+        return `<button type="button" class="score-btn ${side}${on ? ' on' : ''}" data-action="${action}" data-match="${escapeHtml(match.id)}" data-pick="${escapeHtml(pick)}" aria-pressed="${on}" aria-label="${label}팀 ${escapeHtml(leagueTeamName(teamId))} ${p.score} 승리">${p.score}${on ? ' ✓' : ''}</button>`;
       })
       .join('');
-
-  return `<div class="card pred-form">
-    <div class="card-head">
-      <h2>🔮 새 예측 매치</h2>
-      <span class="sub">배당은 자동 계산</span>
-    </div>
-
-    <div class="field-label">맵 선택</div>
-    <div class="seg" role="group" aria-label="예측 매치 맵">${segHtml([['hunter', '헌터'], ['inf', '무한']], mapKey, 'set-pred-map')}</div>
-
-    <div class="field-label a">🔵 A팀 선수 <span class="count">${f.teamA.length}명</span></div>
-    <div class="chips">${chips('teamA')}</div>
-
-    <div class="field-label b">🔴 B팀 선수 <span class="count">${f.teamB.length}명</span></div>
-    <div class="chips">${chips('teamB')}</div>
-
-    <label class="field-label" for="predMemo">한줄 메모 (선택)</label>
-    <input id="predMemo" class="input" type="text" maxlength="60" autocomplete="off" placeholder="예: 점심내기 3:3" value="${escapeHtml(f.memo)}">
-
-    ${oddsPreviewHtml(S, mapKey, f.teamA, f.teamB)}
-
-    <button type="button" class="btn primary big full" data-action="save-pred"${valid ? '' : ' disabled'}>🔮 예측 매치 등록</button>
-    ${valid ? '' : `<p class="form-hint">${escapeHtml(err)}</p>`}
-  </div>`;
+    return `<div class="score-group ${side}">
+      <div class="score-group-label ${side}"><b>${label}</b> · ${escapeHtml(leagueTeamName(teamId))} 승리</div>
+      <div class="score-row">${btns}</div>
+    </div>`;
+  };
+  return `<div class="score-picker">${sideRow('a')}${sideRow('b')}</div>`;
 }
 
-function teamBlock(side, names, rate, odd, highlight) {
-  const sideCls = side === 'A' ? 'a' : 'b';
-  const role = odd.role || 'even';
-  return `<div class="team ${sideCls}${highlight ? ' win-team' : ''}">
-    <div class="team-top">
-      <span class="team-name">${side}팀</span>
-      <span class="odds-chip ${role}">${roleLabel(role)} +${odd.points}점</span>
-    </div>
-    <div class="team-names">${escapeHtml(names.join(', '))}</div>
-    <div class="team-rate">평균 승률 ${pctText(Number(rate))}</div>
-  </div>`;
-}
-
-function renderOpenPred(pred) {
-  const id = escapeHtml(pred.id);
-  const mapKey = pred.map === 'inf' ? 'inf' : 'hunter';
-  const validIds = new Set(state.players.map((p) => p.id));
-  const cnt = voteCounts(pred, validIds);
-  const odds = predOdds(pred);
-  const aNames = namesOf(pred.teamA, pred.teamANames);
-  const bNames = namesOf(pred.teamB, pred.teamBNames);
-  const memo = pred.memo ? escapeHtml(pred.memo) : '예측 매치';
-  const pending = isPending('pred', pred.id);
+function leagueVoteControlsHtml(match) {
+  if (match.status === 'closed') return '';
   const me = myPlayer();
+  const mine = me ? (match.votes || {})[me.id] || '' : '';
+  let hint;
+  if (!me) hint = '🙋 위에서 <b>내 이름</b>을 먼저 선택하면 바로 투표할 수 있어요.';
+  else if (mine) hint = `현재 내 예측: <b class="${mine.indexOf('a') === 0 ? 'a' : 'b'}">${escapeHtml(leaguePickLabel(mine))}</b> · 마감 전까지 언제든 바꿀 수 있어요.`;
+  else hint = `${escapeHtml(me.name)}의 예측 — 6개 중 하나를 원탭! 마감 전까지 변경 가능해요.`;
+  return `<div class="my-vote league-vote">
+    <div class="my-vote-head">
+      <span class="my-vote-label">🗳️ ${me ? `<b>${escapeHtml(me.name)}</b>의 예측` : '예측 투표'}</span>
+    </div>
+    ${leagueScoreButtonsHtml(match, 'league-vote', mine)}
+    <p class="tiny vote-hint">${hint}</p>
+  </div>`;
+}
 
-  const voterChips = (ids, side) =>
-    ids.length
-      ? ids.map((pid) => `<span class="voter-chip ${side}">${escapeHtml(nameOf(pid))}</span>`).join('')
-      : '<span class="voter-none">아직 없음</span>';
+function leagueResultPanelHtml(match) {
+  if (match.status === 'closed') return '';
+  const open = state.leagueView.resultOpen === match.id;
+  const btn = `<button type="button" class="btn ghost full league-result-toggle" data-action="league-result-toggle" data-match="${escapeHtml(match.id)}" aria-expanded="${open}">${open ? '▲ 결과 입력 닫기' : '🏁 결과 입력'}</button>`;
+  if (!open) return btn;
+  return `${btn}
+  <div class="result-panel">
+    <p class="tiny">실제 결과를 선택하면 확인창이 뜨고, 확정 즉시 <b>투표자 전원이 3점/1점/0점으로 자동 채점</b>돼요. 누구나 입력할 수 있어요.</p>
+    ${leagueScoreButtonsHtml(match, 'league-result', '')}
+  </div>`;
+}
 
-  let voteControls = '';
+function leagueMemoHtml(match) {
+  const id = escapeHtml(match.id);
+  const memo = String(match.memo || '').trim();
+  const editing = state.leagueView.memoEdit === match.id;
+  const memoLine = memo ? `<div class="league-memo">📝 ${escapeHtml(memo)}</div>` : '';
+  if (editing) {
+    return `${memoLine}<div class="league-memo-edit">
+      <input id="leagueMemoInput" class="input" type="text" maxlength="80" autocomplete="off" placeholder="예: 12/30 저녁 9시 · 점심내기" value="${escapeHtml(state.leagueView.memoDraft)}">
+      <div class="league-memo-btns">
+        <button type="button" class="btn small primary" data-action="league-memo-save" data-match="${id}">저장</button>
+        <button type="button" class="btn small ghost" data-action="league-memo-cancel">취소</button>
+      </div>
+    </div>`;
+  }
+  return `${memoLine}<button type="button" class="link-btn league-memo-btn" data-action="league-memo-edit" data-match="${id}">✏️ ${memo ? '메모 수정' : '메모 추가'}</button>`;
+}
+
+function renderLeagueCard(match) {
+  const id = escapeHtml(match.id);
+  const closed = match.status === 'closed';
+  const sc = leagueScoreLine(match);
+  const aName = leagueTeamName(match.teamA);
+  const bName = leagueTeamName(match.teamB);
+  const winA = closed && match.winner === 'a';
+  const winB = closed && match.winner === 'b';
+  const stateText = closed ? `완료 ${sc ? match.score : ''}`.trim() : '예측중';
+  const center = sc ? ':' : 'VS';
+  const cnt = leagueVoteCounts(match, leagueValidIds());
+
+  return `<article class="card league-card ${closed ? 'closed' : 'open'}" data-match="${id}">
+    <div class="league-card-head">
+      <span class="league-no">경기 ${match.order || ''}</span>
+      <span class="league-round-pill">${match.round || 1}라운드</span>
+      <span class="league-state ${closed ? 'closed' : 'open'}">${escapeHtml(stateText)}</span>
+    </div>
+    <div class="league-face">
+      <div class="lf-team a${winA ? ' win' : ''}">
+        <span class="lf-tag a">A</span>
+        <span class="lf-name">${escapeHtml(aName)}</span>
+        ${sc ? `<span class="lf-score">${sc.a}</span>` : ''}
+      </div>
+      <span class="lf-center">${center}</span>
+      <div class="lf-team b${winB ? ' win' : ''}">
+        <span class="lf-tag b">B</span>
+        <span class="lf-name">${escapeHtml(bName)}</span>
+        ${sc ? `<span class="lf-score">${sc.b}</span>` : ''}
+      </div>
+    </div>
+    ${leagueVoteBoxHtml(match)}
+    ${leagueVoteControlsHtml(match)}
+    ${leagueResultPanelHtml(match)}
+    <div class="league-foot">
+      <div class="league-foot-row">
+        <span class="tiny">${closed ? `채점 완료 · 예측 ${cnt.total}표` : '결과가 확정되면 자동 채점돼요'}</span>
+        ${closed ? `<button type="button" class="link-btn" data-action="league-reopen" data-match="${id}">↩ 결과 되돌리기 (재오픈)</button>` : ''}
+      </div>
+      ${leagueMemoHtml(match)}
+    </div>
+  </article>`;
+}
+
+function renderLeagueMeBar() {
+  const me = myPlayer();
   if (!me) {
     const opts = sortedPlayers()
       .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`)
       .join('');
-    voteControls = `<div class="my-vote empty">
-      <label class="my-vote-label">🙋 먼저 본인 이름을 선택하세요</label>
-      <select class="select" data-change="set-my-player" aria-label="내 이름 선택">
-        <option value="">— 12명 중 내 이름 —</option>
+    return `<div class="card my-vote empty league-me-bar">
+      <label class="my-vote-label" for="leagueMyName">🙋 투표할 내 이름을 선택하세요</label>
+      <select id="leagueMyName" class="select" data-change="set-my-player" aria-label="내 이름 선택">
+        <option value="">— 내 이름 선택 —</option>
         ${opts}
       </select>
     </div>`;
-  } else {
-    const mine = (pred.votes || {})[me.id] || '';
-    voteControls = `<div class="my-vote">
-      <div class="my-vote-head">
-        <span class="my-vote-label">🙋 <b>${escapeHtml(me.name)}</b>의 예측${mine ? ` · 현재 <b class="${mine === 'A' ? 'a' : 'b'}">${mine}팀</b>` : ''}</span>
-        <button type="button" class="link-btn" data-action="tab" data-tab="players">이름 변경</button>
-      </div>
-      <div class="vote-btns">
-        <button type="button" class="vote-btn a${mine === 'A' ? ' on' : ''}" data-action="vote" data-pred="${id}" data-side="A" aria-pressed="${mine === 'A'}">
-          <span class="vb-main">A팀 승리 찍기</span><span class="vb-pts">+${odds.A.points}점</span>
-        </button>
-        <button type="button" class="vote-btn b${mine === 'B' ? ' on' : ''}" data-action="vote" data-pred="${id}" data-side="B" aria-pressed="${mine === 'B'}">
-          <span class="vb-main">B팀 승리 찍기</span><span class="vb-pts">+${odds.B.points}점</span>
-        </button>
-      </div>
-      <p class="tiny vote-hint">${mine ? '탭해서 마감 전까지 몇 번이든 변경할 수 있어요.' : '마감 전까지 1인 1표! 위에서 바로 바꿀 수 있어요.'}</p>
-    </div>`;
   }
-
-  return `<article class="card pred-card open" data-pred="${id}">
-    <div class="pred-head">
-      <span class="map-tag ${mapKey}">${MAP_LABEL[mapKey]}</span>
-      <span class="pred-memo">${memo}</span>
-      <span class="match-when">${escapeHtml(formatWhen(predMs(pred)))}</span>
-    </div>
-
-    <div class="teams">
-      ${teamBlock('A', aNames, pred.rateA, odds.A, false)}
-      <div class="vs-mark">VS</div>
-      ${teamBlock('B', bNames, pred.rateB, odds.B, false)}
-    </div>
-
-    <div class="vote-box">
-      <div class="vote-head">
-        <span class="vote-title">🗳️ 실시간 투표</span>
-        <span class="vote-total">총 ${cnt.total}표</span>
-      </div>
-      <div class="vote-bar" role="img" aria-label="A팀 ${cnt.pctA}%, B팀 ${cnt.pctB}%">
-        <span class="vote-fill a" style="width:${cnt.pctA}%"></span>
-        <span class="vote-fill b" style="width:${cnt.pctB}%"></span>
-      </div>
-      <div class="vote-counts">
-        <span class="vc a">A ${cnt.A}표 · ${cnt.pctA}%</span>
-        <span class="vc b">${cnt.pctB}% · ${cnt.B}표 B</span>
-      </div>
-      <div class="voters">
-        <div class="voters-col a">${voterChips(cnt.votersA, 'a')}</div>
-        <div class="voters-col b">${voterChips(cnt.votersB, 'b')}</div>
-      </div>
-    </div>
-
-    ${voteControls}
-
-    <div class="pred-actions">
-      <button type="button" class="btn close-btn a" data-action="close-pred" data-pred="${id}" data-side="A">🏁 A팀 승리 확정</button>
-      <button type="button" class="btn close-btn b" data-action="close-pred" data-pred="${id}" data-side="B">🏁 B팀 승리 확정</button>
-    </div>
-    <div class="pred-foot">
-      <span class="tiny">확정하면 경기 기록 + 포인트가 자동 반영!</span>
-      <button type="button" class="del-btn${pending ? ' armed' : ''}" data-action="delete-pred" data-pred="${id}">${pending ? '한 번 더 탭!' : '예측 삭제'}</button>
-    </div>
-  </article>`;
+  return `<div class="league-me-set">
+    <span>🙋 <b>${escapeHtml(me.name)}</b>으로 예측 중</span>
+    <button type="button" class="link-btn" data-action="tab" data-tab="players">이름 변경</button>
+  </div>`;
 }
 
-function renderClosedPred(pred) {
-  const id = escapeHtml(pred.id);
-  const mapKey = pred.map === 'inf' ? 'inf' : 'hunter';
-  const validIds = new Set(state.players.map((p) => p.id));
-  const cnt = voteCounts(pred, validIds);
-  const odds = predOdds(pred);
-  const aNames = namesOf(pred.teamA, pred.teamANames);
-  const bNames = namesOf(pred.teamB, pred.teamBNames);
-  const memo = pred.memo ? escapeHtml(pred.memo) : '예측 매치';
-  const pending = isPending('pred', pred.id);
-  const result = pred.result === 'B' ? 'B' : 'A';
-  const out = predictionOutcome(pred);
-  const correctList = out.correct.filter((c) => validIds.has(c.id));
-  const wrongList = out.wrong.filter((c) => validIds.has(c.id));
-
-  const correctHtml = correctList.length
-    ? correctList
-        .map((c) => `<span class="hit-chip ${c.side === 'A' ? 'a' : 'b'}">${escapeHtml(nameOf(c.id))} <b>+${c.points}점</b></span>`)
-        .join('')
-    : '<span class="voter-none">적중한 사람이 없어요 😱</span>';
-
-  return `<article class="card pred-card closed" data-pred="${id}">
-    <div class="pred-head">
-      <span class="map-tag ${mapKey}">${MAP_LABEL[mapKey]}</span>
-      <span class="pred-memo">${memo}</span>
-      <span class="result-badge ${result === 'A' ? 'a' : 'b'}">${result}팀 승리</span>
+function renderLeagueStandings() {
+  const rows = computeLeagueStandings(state.league);
+  const body = rows
+    .map((r) => {
+      const lead = r.rank === 1 && r.played > 0;
+      const diffText = r.diff > 0 ? '+' + r.diff : String(r.diff);
+      return `<div class="league-trow${lead ? ' lead' : ''}">
+        <span class="lg-rank${lead ? ' crown' : ''}">${lead ? '👑' : r.rank}</span>
+        <span class="lg-team">${escapeHtml(r.name)}</span>
+        <span class="lg-num w">${r.w}</span>
+        <span class="lg-num l">${r.l}</span>
+        <span class="lg-num sets">${r.gw}-${r.gl}</span>
+        <span class="lg-num diff ${r.diff > 0 ? 'plus' : r.diff < 0 ? 'minus' : ''}">${diffText}</span>
+        <span class="lg-num played">${r.played}</span>
+      </div>`;
+    })
+    .join('');
+  return `<div class="card league-standings">
+    <div class="card-head">
+      <h2>🏆 5팀 리그 순위표</h2>
+      <span class="sub">승수 → 세트득실 → 다득점</span>
     </div>
-    <div class="pred-when">${escapeHtml(formatWhen(predClosedMs(pred)))} 마감</div>
-
-    <div class="teams compact">
-      <div class="team a${result === 'A' ? ' win-team' : ''}">
-        <div class="team-top"><span class="team-name">A팀</span><span class="odds-chip ${odds.A.role}">${roleLabel(odds.A.role)} +${odds.A.points}점</span></div>
-        <div class="team-names">${escapeHtml(aNames.join(', '))}</div>
+    <div class="league-table" role="table" aria-label="5팀 리그 순위표">
+      <div class="league-thead" role="row">
+        <span>#</span><span>팀</span><span>승</span><span>패</span><span>세트</span><span>득실</span><span>경기</span>
       </div>
-      <div class="vs-mark">VS</div>
-      <div class="team b${result === 'B' ? ' win-team' : ''}">
-        <div class="team-top"><span class="team-name">B팀</span><span class="odds-chip ${odds.B.role}">${roleLabel(odds.B.role)} +${odds.B.points}점</span></div>
-        <div class="team-names">${escapeHtml(bNames.join(', '))}</div>
-      </div>
+      ${body}
     </div>
-
-    <div class="vote-mini">A ${cnt.A}표 vs B ${cnt.B}표 · 총 ${cnt.total}표</div>
-    <div class="outcome-box">
-      <div class="outcome-title">🎯 적중 ${correctList.length}명${wrongList.length ? ` · 빗나감 ${wrongList.length}명` : ''}</div>
-      <div class="hit-chips">${correctHtml}</div>
-    </div>
-
-    <div class="pred-foot">
-      <button type="button" class="link-btn" data-action="undo-pred" data-pred="${id}">↩ 마감 취소 (되돌리기)</button>
-      <button type="button" class="del-btn${pending ? ' armed' : ''}" data-action="delete-pred" data-pred="${id}">${pending ? '한 번 더 탭!' : '예측 삭제'}</button>
-    </div>
-  </article>`;
+    <p class="tiny checksum-note">세트 = 세트 점수(득-실) · 득실 = 세트 득실 차 · 경기 = 치른 경기 수</p>
+  </div>`;
 }
 
-function renderOracleRanking() {
-  const board = computeOracleRanking(state.players, state.predictions);
-  const attempted = board.filter((r) => r.attempts > 0);
-  const anyAttempt = attempted.length > 0;
-  const lastAttemptedId = attempted.length >= 2 ? attempted[attempted.length - 1].id : null;
-
+function renderLeagueRanking() {
+  const board = computeLeagueRanking(state.players, state.league);
+  const participants = board.filter((r) => r.attempts > 0).length;
   const rows = board
     .map((r) => {
-      const isTop = r.rank === 1 && anyAttempt && r.points > 0;
-      const isLast = r.id === lastAttemptedId && !isTop;
-      const rateStr = r.attempts ? `${Math.round(r.rate * 100)}%` : '—';
-      const streak = r.bestStreak > r.streak ? `🔥 연속 ${r.streak} · 최고 ${r.bestStreak}` : `🔥 연속 ${r.streak}`;
-      return `<li class="oracle-row${isTop ? ' top' : ''}">
-        <span class="rank-badge${isTop ? ' crown' : ''}">${isTop ? '👑' : r.rank}</span>
+      const rateStr = r.attempts ? Math.round(r.rate * 100) + '%' : '—';
+      const badge = r.isTop ? '👑' : r.rank;
+      return `<li class="oracle-row${r.isTop ? ' top' : ''}${r.isLast ? ' last' : ''}">
+        <span class="rank-badge${r.isTop ? ' crown' : ''}">${badge}</span>
         <div class="oracle-main">
-          <div class="oracle-name">${escapeHtml(r.name)}${r.id === state.myId ? '<span class="me-tag">나</span>' : ''}${isTop ? '<span class="title-tag">예측왕</span>' : ''}${isLast ? '<span class="title-tag dead">꼴찌</span>' : ''}</div>
-          <div class="oracle-sub">적중 ${r.hits}/${r.attempts} (${rateStr}) · ${streak}</div>
+          <div class="oracle-name">${escapeHtml(r.name)}${r.id === state.myId ? '<span class="me-tag">나</span>' : ''}${r.isTop ? '<span class="title-tag">승부의 신</span>' : ''}${r.isLast ? '<span class="title-tag dead">꼴찌</span>' : ''}</div>
+          <div class="oracle-sub">완벽 3점 <b>${r.exact}회</b> · 승리 1점 <b>${r.hits}회</b> · 적중률 ${rateStr} · 참여 ${r.attempts}경기</div>
         </div>
         <div class="oracle-pts"><strong>${r.points}</strong><span>점</span></div>
       </li>`;
     })
     .join('');
-
-  return `<div class="card oracle-rank">
+  return `<div class="card oracle-rank league-rank">
     <div class="card-head">
-      <h2>👑 예측왕 랭킹</h2>
-      <span class="sub">포인트 → 적중률 → 연속 적중</span>
+      <h2>👑 승부의 신 랭킹</h2>
+      <span class="sub">총점 → 완벽 적중 → 적중률</span>
     </div>
     <ul class="oracle-list">${rows || '<li class="empty-li">선수가 없어요.</li>'}</ul>
-    <p class="tiny checksum-note">${anyAttempt ? '동점이면 적중률 → 최고 연속 적중 → 현재 연속 적중 순으로 앞섭니다.' : '마감된 예측에 참여하면 포인트가 쌓이기 시작해요.'}</p>
+    <p class="tiny checksum-note">${participants >= 2 ? '1위 👑 승부의 신 · 최하위 💀 꼴찌 배지는 종료된 경기에 참여한 사람이 2명 이상일 때 표시돼요.' : '종료된 경기에 예측하면 점수와 순위가 쌓이기 시작해요.'} 동점이면 완벽 적중 → 승리 적중 → 적중률 순.</p>
   </div>`;
 }
 
 function renderOracle() {
   if (!state.players.length) return renderEmptyPlayers();
-  const S = computeStats(state.players, state.matches);
-  const formOpen = isPredFormOpen();
-  const all = state.predictions.slice().sort((a, b) => predMs(b) - predMs(a));
-  const openPreds = all.filter((p) => p.status === 'open');
-  const closedPreds = all.filter((p) => p.status !== 'open').sort((a, b) => predClosedMs(b) - predClosedMs(a));
+  const view = state.leagueView;
+  const filter = view.filter === 'open' || view.filter === 'closed' ? view.filter : 'all';
+  const all = sortLeagueMatches(state.league);
+  const openCount = all.filter((m) => m.status !== 'closed').length;
+  const closedCount = all.length - openCount;
+  const counts = { all: all.length, open: openCount, closed: closedCount };
+  const shown = filterLeagueMatches(state.league, filter);
+
+  const filterSeg = ['all', 'open', 'closed']
+    .map((k) => {
+      const on = k === filter;
+      return `<button type="button" class="seg-btn${on ? ' active' : ''}" data-action="league-filter" data-filter="${k}" aria-pressed="${on}">${LEAGUE_FILTER_LABEL[k]} <span class="seg-count">${counts[k]}</span></button>`;
+    })
+    .join('');
+
+  const cardsHtml = shown.length
+    ? shown.map(renderLeagueCard).join('')
+    : `<div class="card empty-card small"><p class="tiny">${all.length ? '이 조건의 경기가 없어요.' : state.conn === 'error' ? '리그 대진을 불러오지 못했어요. Firestore 연결·규칙을 확인해 주세요.' : '5팀 풀리그 10경기 대진을 준비하고 있어요…'}</p></div>`;
 
   return `<section class="tab-page" aria-label="승부의 신">
     <div class="oracle-hero">
       <div class="oracle-hero-ico">🔮</div>
       <div class="oracle-hero-text">
-        <h2>승부의 신</h2>
-        <p>정배 적중 <b>+10점</b> · 언더독 적중 <b>+15~25점</b></p>
-        <p class="tiny">12명이 경기를 예측하고 포인트를 쌓아요. 마감하면 <b>경기 기록</b>과 <b>포인트</b>가 자동 반영!</p>
+        <h2>승부의 신 · 5팀 풀리그</h2>
+        <p>5판 3선승 · <b>승리만 +1</b> · <b>스코어까지 +3</b> · 오답 0</p>
+        <p class="tiny">5팀 풀리그 10경기. 스코어까지 맞히면 <b>+3점</b>, 승리만 맞히면 <b>+1점</b>, 못 맞히면 0점!</p>
       </div>
     </div>
 
-    <div class="open-badge oracle" role="note">🔓 로그인 없이 팀원 누구나 — 예측 등록·투표·마감 바로 가능!</div>
+    <div class="open-badge oracle" role="note">🔓 로그인 없이 누구나 투표 · 결과 입력 가능</div>
+    <div class="rule-badge-bar" role="note">승리만 +1 · 스코어까지 +3 · 오답 0</div>
+    <p class="tiny league-note">ℹ️ 리그 결과는 개인 맵별 전적에 자동 합산되지 않아요. <b>개인 맵별 전적은 '경기 기록'에서 따로 입력</b>해 주세요.</p>
 
-    <button type="button" class="btn ghost full toggle-form-btn" data-action="toggle-pred-form" aria-expanded="${formOpen}">${formOpen ? '▲ 새 예측 매치 등록 닫기' : '＋ 새 예측 매치 등록'}</button>
-    ${formOpen ? renderOracleForm(S) : ''}
+    ${renderLeagueStandings()}
 
-    <div class="section-title"><span>⏳ 진행 중인 예측</span><span class="pill">${openPreds.length}</span></div>
-    ${openPreds.length ? openPreds.map(renderOpenPred).join('') : `<div class="card empty-card small"><p class="tiny">진행 중인 예측이 없어요. ${formOpen ? '위에서 새 예측 매치를 등록해 보세요!' : '＋ 버튼으로 새 예측 매치를 등록해 보세요!'}</p></div>`}
+    ${renderLeagueRanking()}
 
-    ${renderOracleRanking()}
-
-    <div class="section-title"><span>🏁 마감된 예측</span><span class="pill">${closedPreds.length}</span></div>
-    ${closedPreds.length ? closedPreds.map(renderClosedPred).join('') : `<div class="card empty-card small"><p class="tiny">아직 마감된 예측이 없어요.</p></div>`}
+    <div class="section-title"><span>⚔️ 풀리그 10경기 대진 &amp; 예측</span><span class="pill">${all.length}</span></div>
+    ${renderLeagueMeBar()}
+    <div class="seg seg-3 league-filter" role="group" aria-label="경기 상태 필터">${filterSeg}</div>
+    ${cardsHtml}
   </section>`;
 }
 
@@ -1252,169 +1241,126 @@ function saveRecord() {
     });
 }
 
-function savePrediction() {
-  const f = state.pred;
-  const mapKey = safeMapKey(f.map);
-  const err = validateNewPrediction(mapKey, f.teamA, f.teamB);
-  if (err) {
-    showToast('⚠️ ' + err);
-    return;
-  }
-  const S = computeStats(state.players, state.matches);
-  const rateA = teamWinRate(f.teamA, S, mapKey);
-  const rateB = teamWinRate(f.teamB, S, mapKey);
-  const odds = calcOdds(rateA, rateB);
-  const pm = playerMap();
-  const teamA = f.teamA.slice();
-  const teamB = f.teamB.slice();
-  const payload = {
-    map: mapKey,
-    teamA,
-    teamB,
-    teamANames: teamA.map((id) => (pm[id] ? pm[id].name : '삭제된 선수')),
-    teamBNames: teamB.map((id) => (pm[id] ? pm[id].name : '삭제된 선수')),
-    memo: String(f.memo || '').trim().slice(0, 60),
-    rateA,
-    rateB,
-    odds,
-    status: 'open',
-    result: null,
-    votes: {},
-    createdAt: serverTimestamp(),
-    createdAtMs: Date.now(),
-  };
-  state.pred.teamA = [];
-  state.pred.teamB = [];
-  state.pred.memo = '';
-  state.pred.open = null;
-  render();
-  addDoc(collection(db, 'predictions'), payload)
-    .then(() => showToast('🔮 예측 매치 등록 완료! 이제 12명이 투표할 수 있어요'))
-    .catch((e) => showToast('❌ 예측 등록 실패: ' + friendlyError(e)));
-}
+/* ------------------------------------------------------------------ */
+/* v3 승부의 신 5팀 풀리그 actions                                      */
+/* ------------------------------------------------------------------ */
 
-function castVote(predId, side) {
+async function leagueVote(matchId, pick) {
   const me = myPlayer();
   if (!me) {
-    showToast('먼저 본인 이름을 선택해 주세요');
+    showToast('🙋 먼저 내 이름을 선택해 주세요');
     return;
   }
-  const pred = state.predictions.find((p) => p.id === predId);
-  if (!pred || pred.status !== 'open') {
-    showToast('이미 마감된 예측이에요');
+  const match = state.league.find((m) => m.id === matchId);
+  if (!match || match.status === 'closed') {
+    showToast('이미 결과가 확정된 경기예요');
     return;
   }
-  if (side !== 'A' && side !== 'B') return;
-  updateDoc(doc(db, 'predictions', predId), { ['votes.' + me.id]: side })
-    .then(() => showToast(`🗳️ ${me.name} → ${side}팀 승리 예측!`))
-    .catch((e) => showToast('❌ 투표 실패: ' + friendlyError(e)));
+  const p = parseLeaguePick(pick);
+  if (!p) return;
+  try {
+    await updateDoc(doc(db, 'league_matches', matchId), { ['votes.' + me.id]: pick });
+    showToast(`🗳️ ${me.name} → ${leaguePickLabel(pick)} 예측!`);
+  } catch (e) {
+    showToast('❌ 투표 실패: ' + friendlyError(e));
+  }
 }
 
-function askClosePred(pred, side) {
-  const mapKey = safeMapKey(pred.map);
-  const validIds = new Set(state.players.map((p) => p.id));
-  const cnt = voteCounts(pred, validIds);
-  const winnerNames = side === 'A' ? namesOf(pred.teamA, pred.teamANames) : namesOf(pred.teamB, pred.teamBNames);
-  const loserNames = side === 'A' ? namesOf(pred.teamB, pred.teamBNames) : namesOf(pred.teamA, pred.teamANames);
-  const winnerVoters = (side === 'A' ? cnt.votersA : cnt.votersB).filter((id) => validIds.has(id));
-  const odds = predOdds(pred);
-  const correctLine = winnerVoters.length
-    ? winnerVoters.map((id) => `${nameOf(id)} +${odds[side].points}점`).join(', ')
-    : '이번엔 적중자가 없어요';
-
+function askLeagueResult(match, pick) {
+  const p = parseLeaguePick(pick);
+  if (!p) return;
+  const winnerName = leagueTeamName(p.side === 'a' ? match.teamA : match.teamB);
+  const loserName = leagueTeamName(p.side === 'a' ? match.teamB : match.teamA);
+  const validIds = leagueValidIds();
+  const votes = match.votes || {};
+  let exact = 0;
+  let hit = 0;
+  let miss = 0;
+  Object.keys(votes).forEach((id) => {
+    if (!validIds.has(id)) return;
+    const g = gradeLeaguePick(votes[id], { status: 'closed', winner: p.side, score: p.score });
+    if (!g) return;
+    if (g.points === 3) exact += 1;
+    else if (g.points === 1) hit += 1;
+    else miss += 1;
+  });
+  const total = exact + hit + miss;
   openConfirm({
-    title: `🏁 ${side}팀 승리로 마감할까요?`,
-    bodyHtml: `<p class="modal-lead"><span class="map-tag ${mapKey}">${MAP_LABEL[mapKey]}</span> <b>${escapeHtml(pred.memo || '예측 매치')}</b></p>
+    title: `🏁 ${winnerName} ${p.score} 승리로 확정할까요?`,
+    bodyHtml: `<p class="modal-lead">경기 ${match.order} · ${match.round}라운드 <b>${escapeHtml(leagueTeamName(match.teamA))} vs ${escapeHtml(leagueTeamName(match.teamB))}</b></p>
       <div class="modal-box">
-        <div class="mb-row win">🏆 ${side}팀: ${escapeHtml(winnerNames.join(', '))}</div>
-        <div class="mb-row lose">💀 ${side === 'A' ? 'B' : 'A'}팀: ${escapeHtml(loserNames.join(', '))}</div>
+        <div class="mb-row win">🏆 ${escapeHtml(winnerName)} ${p.score} 승</div>
+        <div class="mb-row lose">💀 ${escapeHtml(loserName)}</div>
       </div>
-      <p class="tiny">· 승리팀 ${winnerNames.length}명에게 승 +1, 패배팀 ${loserNames.length}명에게 패 +1이 <b>경기 기록</b>에 자동 추가됩니다.<br>
-      · 적중 ${winnerVoters.length}명: ${escapeHtml(correctLine)}</p>
-      <p class="tiny">마감 후에는 아래 '마감 취소'로 되돌릴 수 있어요.</p>`,
-    confirmText: '마감 확정',
+      <p class="tiny">${total ? `투표자 ${total}명 자동 채점 — 완벽 적중 ${exact}명 <b>+3점 🎯</b> · 승리 적중 ${hit}명 <b>+1점 ✓</b> · 오답 ${miss}명 0점` : '아직 투표자가 없어요. 결과만 확정됩니다.'}</p>
+      <p class="tiny">확정 즉시 ① 리그 순위표 ② 승부의 신 랭킹이 업데이트돼요. 잘못 입력했으면 <b>'결과 되돌리기(재오픈)'</b>로 되돌릴 수 있어요.</p>
+      <p class="tiny">※ 개인 맵별 전적('경기 기록')에는 자동 합산되지 않아요.</p>`,
+    confirmText: '결과 확정',
     danger: false,
-    onConfirm: () => closePrediction(pred.id, side),
+    onConfirm: () => closeLeagueMatch(match.id, p.side, p.score),
   });
 }
 
-async function closePrediction(predId, side) {
-  const pred = state.predictions.find((p) => p.id === predId);
-  if (!pred || pred.status !== 'open') {
-    showToast('이미 마감된 예측이에요');
+async function closeLeagueMatch(matchId, winner, score) {
+  const match = state.league.find((m) => m.id === matchId);
+  if (!match || match.status === 'closed') {
+    showToast('이미 결과가 확정된 경기예요');
     return;
   }
-  const winners = side === 'A' ? pred.teamA : pred.teamB;
-  const losers = side === 'A' ? pred.teamB : pred.teamA;
-  const winnerNames = side === 'A' ? pred.teamANames : pred.teamBNames;
-  const loserNames = side === 'A' ? pred.teamBNames : pred.teamANames;
-  const memoBase = String(pred.memo || '').trim();
-  const memo = (memoBase ? memoBase + ' · ' : '') + '승부의 신';
-  const batch = writeBatch(db);
-  batch.update(doc(db, 'predictions', predId), {
-    status: 'closed',
-    result: side,
-    closedAt: serverTimestamp(),
-    closedAtMs: Date.now(),
-  });
-  batch.set(doc(collection(db, 'matches')), {
-    map: safeMapKey(pred.map),
-    winners: (winners || []).slice(),
-    losers: (losers || []).slice(),
-    winnerNames: (winnerNames || namesOf(winners)).slice(),
-    loserNames: (loserNames || namesOf(losers)).slice(),
-    memo: memo.slice(0, 100),
-    source: 'prediction',
-    predictionId: predId,
-    createdAt: serverTimestamp(),
-    createdAtMs: Date.now(),
-  });
   try {
-    await batch.commit();
-    showToast(`🏁 ${side}팀 승리 마감 완료! 경기 기록 + 포인트 적립`);
+    await updateDoc(doc(db, 'league_matches', matchId), {
+      status: 'closed',
+      winner,
+      score,
+      closedAt: serverTimestamp(),
+      closedAtMs: Date.now(),
+    });
+    state.leagueView.resultOpen = null;
+    render();
+    showToast(`🏁 결과 확정! ${leagueTeamName(winner === 'a' ? match.teamA : match.teamB)} ${score} 승 — 자동 채점 완료`);
   } catch (e) {
-    showToast('❌ 마감 실패: ' + friendlyError(e));
+    showToast('❌ 결과 저장 실패: ' + friendlyError(e));
   }
 }
 
-function askUndoPred(pred) {
+function askLeagueReopen(match) {
+  const sc = leagueScoreLine(match);
+  const winnerName = leagueTeamName(match.winner === 'a' ? match.teamA : match.teamB);
   openConfirm({
-    title: '↩ 마감을 취소할까요?',
-    bodyHtml: `<p><b>${escapeHtml(pred.memo || '예측 매치')}</b>이 다시 <b>진행 중</b>으로 돌아갑니다.</p>
-      <p class="tiny">마감 때 자동 기록된 <b>경기 기록 1건이 삭제</b>되고, 적립됐던 포인트·예측왕 랭킹도 함께 되돌아가요.</p>`,
-    confirmText: '마감 취소',
+    title: '↩ 결과를 되돌릴까요?',
+    bodyHtml: `<p><b>${escapeHtml(leagueTeamName(match.teamA))} vs ${escapeHtml(leagueTeamName(match.teamB))}</b> 경기를 다시 <b>진행중(예측중)</b>으로 재오픈합니다.</p>
+      <p class="tiny">입력했던 결과${sc ? ` (${escapeHtml(winnerName)} ${escapeHtml(match.score)} 승)` : ''}와 채점·순위표 반영이 사라지고, 남아 있는 투표로 다시 예측을 바꿀 수 있어요.</p>`,
+    confirmText: '재오픈',
     danger: true,
-    onConfirm: () => undoPrediction(pred.id),
+    onConfirm: () => reopenLeagueMatch(match.id),
   });
 }
 
-async function undoPrediction(predId) {
-  const linked = state.matches.filter((m) => m.predictionId === predId);
-  const batch = writeBatch(db);
-  batch.update(doc(db, 'predictions', predId), {
-    status: 'open',
-    result: null,
-    closedAt: null,
-    closedAtMs: null,
-  });
-  linked.forEach((m) => batch.delete(doc(db, 'matches', m.id)));
+async function reopenLeagueMatch(matchId) {
   try {
-    await batch.commit();
-    showToast('↩ 마감을 취소했어요. 다시 투표를 받을 수 있어요');
+    await updateDoc(doc(db, 'league_matches', matchId), {
+      status: 'open',
+      winner: '',
+      score: '',
+      closedAtMs: 0,
+    });
+    showToast('↩ 경기를 재오픈했어요. 다시 예측·결과 입력이 가능해요');
   } catch (e) {
-    showToast('❌ 취소 실패: ' + friendlyError(e));
+    showToast('❌ 재오픈 실패: ' + friendlyError(e));
   }
 }
 
-function deletePrediction(predId) {
-  const linked = state.matches.filter((m) => m.predictionId === predId);
-  const batch = writeBatch(db);
-  linked.forEach((m) => batch.delete(doc(db, 'matches', m.id)));
-  batch.delete(doc(db, 'predictions', predId));
-  batch
-    .commit()
-    .then(() => showToast(linked.length ? '🗑️ 예측과 연결된 경기 기록을 삭제했어요' : '🗑️ 예측을 삭제했어요'))
-    .catch((e) => showToast('❌ 삭제 실패: ' + friendlyError(e)));
+async function saveLeagueMemo(matchId) {
+  const memo = String(state.leagueView.memoDraft || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+  try {
+    await updateDoc(doc(db, 'league_matches', matchId), { memo });
+    state.leagueView.memoEdit = null;
+    state.leagueView.memoDraft = '';
+    render();
+    showToast(memo ? '📝 메모를 저장했어요' : '📝 메모를 지웠어요');
+  } catch (e) {
+    showToast('❌ 메모 저장 실패: ' + friendlyError(e));
+  }
 }
 
 function deleteMatch(matchId) {
@@ -1630,71 +1576,58 @@ async function handleClick(e) {
       saveRecord();
       break;
     }
-    case 'set-pred-map': {
-      const m = safeMapKey(el.dataset.map);
-      if (m) {
-        state.pred.map = m;
+    case 'league-filter': {
+      const f = el.dataset.filter;
+      if (f === 'all' || f === 'open' || f === 'closed') {
+        state.leagueView.filter = f;
         render();
       }
       break;
     }
-    case 'toggle-pred-pick': {
-      const id = el.dataset.id;
-      const team = el.dataset.team;
-      if (!id || (team !== 'teamA' && team !== 'teamB')) break;
-      const mineKey = team;
-      const otherKey = team === 'teamA' ? 'teamB' : 'teamA';
-      const mine = state.pred[mineKey];
-      const others = state.pred[otherKey];
-      const inMine = mine.indexOf(id);
-      if (inMine !== -1) {
-        mine.splice(inMine, 1);
-      } else {
-        const inOther = others.indexOf(id);
-        if (inOther !== -1) others.splice(inOther, 1);
-        mine.push(id);
-      }
+    case 'league-vote': {
+      const mid = el.dataset.match;
+      const pick = el.dataset.pick;
+      if (mid && pick) leagueVote(mid, pick);
+      break;
+    }
+    case 'league-result-toggle': {
+      const mid = el.dataset.match;
+      if (!mid) break;
+      state.leagueView.resultOpen = state.leagueView.resultOpen === mid ? null : mid;
       render();
       break;
     }
-    case 'toggle-pred-form': {
-      state.pred.open = !isPredFormOpen();
+    case 'league-result': {
+      const mid = el.dataset.match;
+      const pick = el.dataset.pick;
+      const match = state.league.find((m) => m.id === mid);
+      if (match && match.status !== 'closed') askLeagueResult(match, pick);
+      break;
+    }
+    case 'league-reopen': {
+      const mid = el.dataset.match;
+      const match = state.league.find((m) => m.id === mid);
+      if (match) askLeagueReopen(match);
+      break;
+    }
+    case 'league-memo-edit': {
+      const mid = el.dataset.match;
+      const match = state.league.find((m) => m.id === mid);
+      if (!match) break;
+      state.leagueView.memoEdit = mid;
+      state.leagueView.memoDraft = String(match.memo || '');
       render();
       break;
     }
-    case 'save-pred': {
-      savePrediction();
+    case 'league-memo-cancel': {
+      state.leagueView.memoEdit = null;
+      state.leagueView.memoDraft = '';
+      render();
       break;
     }
-    case 'vote': {
-      const pid = el.dataset.pred;
-      const side = el.dataset.side;
-      if (pid) castVote(pid, side);
-      break;
-    }
-    case 'close-pred': {
-      const pid = el.dataset.pred;
-      const side = el.dataset.side === 'B' ? 'B' : 'A';
-      const pred = state.predictions.find((p) => p.id === pid);
-      if (pred) askClosePred(pred, side);
-      break;
-    }
-    case 'undo-pred': {
-      const pid = el.dataset.pred;
-      const pred = state.predictions.find((p) => p.id === pid);
-      if (pred) askUndoPred(pred);
-      break;
-    }
-    case 'delete-pred': {
-      const pid = el.dataset.pred;
-      if (!pid) break;
-      if (isPending('pred', pid)) {
-        state.pendingDelete = null;
-        render();
-        deletePrediction(pid);
-      } else {
-        armDelete('pred', pid);
-      }
+    case 'league-memo-save': {
+      const mid = el.dataset.match;
+      if (mid) saveLeagueMemo(mid);
       break;
     }
     case 'delete-match': {
@@ -1756,7 +1689,7 @@ function handleInput(e) {
   const t = e.target;
   if (!t || !t.id) return;
   if (t.id === 'recordMemo') state.record.memo = t.value;
-  else if (t.id === 'predMemo') state.pred.memo = t.value;
+  else if (t.id === 'leagueMemoInput') state.leagueView.memoDraft = t.value;
   else if (t.id === 'newPlayerName') state.playerNewName = t.value;
 }
 
@@ -1824,13 +1757,18 @@ function subscribeAll() {
     (err) => onSnapError('matches', err)
   );
   onSnapshot(
-    collection(db, 'predictions'),
+    collection(db, 'league_matches'),
     { includeMetadataChanges: true },
     (snap) => {
-      state.predictions = snap.docs.map((d) => Object.assign({ id: d.id }, d.data()));
-      onSnap('predictions', snap);
+      state.league = sortLeagueMatches(snap.docs.map((d) => Object.assign({ id: d.id }, d.data())));
+      onSnap('league', snap);
+      if (!snap.docs.length && !snap.metadata.fromCache) {
+        ensureLeagueSeed().finally(() => {
+          if (!state.league.length) render();
+        });
+      }
     },
-    (err) => onSnapError('predictions', err)
+    (err) => onSnapError('league', err)
   );
 }
 
@@ -1878,6 +1816,51 @@ async function ensureSeed() {
   }
 }
 
+// v3 · 5팀 풀리그 10경기(l1~l10) 자동 시드 — 이미 리그 데이터가 있으면 건드리지 않음
+async function ensureLeagueSeed() {
+  if (leagueSeedAttempted) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  leagueSeedAttempted = true;
+  try {
+    const metaRef = doc(db, 'meta', 'league_seed');
+    const metaSnap = await getDoc(metaRef);
+    if (metaSnap.exists()) return;
+
+    const leagueSnap = await getDocs(collection(db, 'league_matches'));
+    const batch = writeBatch(db);
+    const now = Date.now();
+    if (leagueSnap.empty) {
+      buildLeagueSchedule().forEach((m) => {
+        batch.set(doc(db, 'league_matches', m.id), {
+          teamA: m.teamA,
+          teamB: m.teamB,
+          round: m.round,
+          order: m.order,
+          status: 'open',
+          winner: '',
+          score: '',
+          memo: '',
+          votes: {},
+          createdAt: serverTimestamp(),
+          createdAtMs: now,
+        });
+      });
+      batch.set(metaRef, { count: 10, version: 1, seededAt: serverTimestamp(), seededAtMs: now });
+    } else {
+      batch.set(metaRef, { count: leagueSnap.size, version: 1, adoptedExisting: true, seededAt: serverTimestamp(), seededAtMs: now });
+    }
+    await batch.commit();
+  } catch (e) {
+    leagueSeedAttempted = false;
+    console.warn('[league seed]', e);
+    if (e && e.code === 'permission-denied' && !state.league.length) {
+      state.conn = 'error';
+      state.connError = 'Firestore 규칙이 리그 시드 작성을 거부했어요. 선수 관리 탭에서 규칙을 복사해 콘솔에 게시해 주세요.';
+      render();
+    }
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* Boot                                                                */
 /* ------------------------------------------------------------------ */
@@ -1890,10 +1873,12 @@ function bindGlobalEvents() {
 
   window.addEventListener('online', () => {
     seedAttempted = false;
+    leagueSeedAttempted = false;
     ensureSeed().finally(() => {
       state.seeding = false;
       render();
     });
+    ensureLeagueSeed();
     recomputeConn();
     render();
   });
@@ -1931,6 +1916,7 @@ function boot() {
     state.seeding = false;
     render();
   });
+  ensureLeagueSeed();
 }
 
 boot();

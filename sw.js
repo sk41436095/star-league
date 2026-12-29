@@ -5,7 +5,7 @@
  *   외부 요청은 fetch 핸들러를 거치지 않고 그대로 네트워크로 보냅니다.
  * · 앱 파일을 고쳐서 다시 배포할 때는 아래 CACHE_NAME 버전을 올려 주세요.
  */
-const CACHE_NAME = 'star-league-shell-v2';
+const CACHE_NAME = 'star-league-shell-v3';
 
 const APP_SHELL = [
   './',
